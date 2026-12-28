@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: GPL-2.0
 """Check the reference model and build both modules without touching host devices."""
 import argparse
+import csv
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -88,18 +90,54 @@ def check_programs(work):
     compare("proto", [words[i] for i in range(0, 48, 4)], proto)
 
 
+def tlbi_cases(work):
+    # Derive SYS encodings from Arm accessors, not the production masks.
+    # The supported EL1 profile is deliberately smaller than the catalogue.
+    profile = {name + suffix: kind for name, kind in (
+        ('VMALLE1', 'all'), ('ASIDE1', 'ASID'), ('VAE1', 'VA'),
+        ('VALE1', 'VA'), ('VAAE1', 'VA'), ('VAALE1', 'VA'))
+        for suffix in ('', 'IS')}
+    seen = set()
+    with (ROOT.parent / 'docs/a64/accessors.tsv').open() as spec, \
+            (work / 'tlbi_cases.inc').open('w') as out:
+        for row in csv.DictReader(spec, delimiter='\t'):
+            if row['accessor'] != 'TLBI':
+                continue
+            name = row['name']
+            kind = profile.get(name)
+            action = 'TLBI-' + kind if kind else 'UNDEF'
+            if row['action'] != action or name in seen:
+                raise ValueError(f'inconsistent TLBI profile: {name}')
+            seen.add(name)
+            fields = ''.join(row[k] for k in ('op0', 'op1', 'CRn', 'CRm', 'op2'))
+            if len(fields) != 16:
+                raise ValueError(f'bad SYS encoding: {name}')
+            word = 0xd5000000 | (int(fields, 2) << 5)
+            expected = {None: 0, 'VA': 1, 'ASID': 2, 'all': 4}[kind]
+            out.write(f'{{0x{word:08x}U, {expected}}}, /* {name} */\n')
+    if profile.keys() - seen:
+        raise ValueError('missing base TLBI encodings')
+
+
 def offline(work, sanitize):
     check_programs(work)
+    tlbi_cases(work)
     native = work / "native.o"
     run([CLANG, "-c", "tests/abi.c", "-o", native])
     reference = abi_bytes(native)
-    flags = ["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-g"]
+    flags = ["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-g",
+             "-DSH_TEST_LOCAL", "-DSH_LOCAL_TIMER"]
     env = os.environ.copy()
     if sanitize:
         flags += ["-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                   "-fno-omit-frame-pointer"]
         libs = run([CLANG, "-print-resource-dir"], capture=True).strip() + "/lib/linux"
         env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, [libs, env.get("LD_LIBRARY_PATH")]))
+    permissions = work / "stage1-direct-permissions"
+    run([CLANG, *flags, "-O2", "-DPAGE_SIZE=4096UL", "-ffunction-sections",
+         "-fdata-sections", "tests/check_ghost_permissions.c", "-Wl,--gc-sections",
+         "-o", permissions])
+    run([permissions], env=env)
     ddk = KDIR / "usr/include"
     variants = [("native", 4096, ["-O1"])]
     if (ddk / "asm/kvm.h").is_file():
@@ -113,16 +151,19 @@ def offline(work, sanitize):
     for name, size, extra in variants:
         print(f"Testing {name}, simulated page size {size}, sanitizers={sanitize}", flush=True)
         exe = work / f"offline-{name}-{size}"
-        run([CLANG, *flags, *extra, f"-DPAGE_SIZE={size}UL", *TEST_FILES, "-o", exe])
+        run([CLANG, *flags, *extra, '-I', work, f"-DPAGE_SIZE={size}UL", *TEST_FILES, "-o", exe])
         run([exe], env=env)
     return reference
 
 
 def module_sources(backend):
-    sources = ["Makefile", "main.c", "uapi.h", "execute.h", *BACKEND]
+    sources = ["Makefile", "main.c", "uapi.h", "execute.h", "a64_profile.h", *BACKEND]
     if backend == "el1":
         sources = [f for f in sources if f not in ("reference.c", "integer.c", "simd.c")]
-        sources.extend(["el1.c", "el1.h", "shadow.c", "entry.S", "gki.c", "gki.h"])
+        sources.extend(["el1.c", "el1.h", "shadow.c", "hyp_window.c", "hyp_window.h",
+                        "entry.S", "gki.c", "gki.h",
+                        "a64_policy.h", "a64_table.h", "a64_cache.h", "a64_rewrite.h", "markers.h",
+                        "vtee_route.h"])
         sources.extend(p.relative_to(ROOT) for p in (ROOT / "kr").glob("*")
                        if p.suffix in {".h", ".c", ".S"})
     return sources
@@ -162,6 +203,55 @@ def check_gate(obj):
         save, branch = struct.unpack_from("<II", code, slot * 128)
         if save != 0xd51bd040 or branch >> 26 != 5:  # MSR TPIDR_EL0, X0 and B
             raise RuntimeError(f"misplaced hardware vector {slot}")
+    # Decode the built object, independent of assembly labels and macros.
+    # All direct targets stay in the gate. Each LDR literal must name
+    # exactly one of the register, maintenance/counter or DAIF rule slots.
+    def signed(value, width):
+        return (value ^ (1 << (width - 1))) - (1 << (width - 1))
+
+    literals = []
+    for off in range(0, 4096, 4):
+        op, = struct.unpack_from("<I", code, off)
+        if op & 0x3b000000 == 0x18000000:
+            target = off + 4 * signed((op >> 5) & 0x7ffff, 19)
+            if op >> 24 != 0x58:
+                raise RuntimeError(f"unexpected literal operation at {off:#x}")
+            literals.append((target, op & 31))
+            if target == 4192:
+                guard, = struct.unpack_from("<I", code, off + 4)
+                if guard & ~0x7ffe0 not in tuple(0x36000000 | (bit << 19) | (op & 31)
+                                                  for bit in range(3)):
+                    raise RuntimeError(f"gate rule load has no matching DAIF/SP guard at {off:#x}")
+        elif op & 0x7c000000 == 0x14000000:
+            target = off + 4 * signed(op & 0x3ffffff, 26)
+        elif op & 0xff000000 == 0x54000000 or op & 0x7e000000 == 0x34000000:
+            target = off + 4 * signed((op >> 5) & 0x7ffff, 19)
+        elif op & 0x7e000000 == 0x36000000:
+            target = off + 4 * signed((op >> 5) & 0x3fff, 14)
+        else:
+            continue
+        if op & 0x3b000000 != 0x18000000 and not 0 <= target < 4096:
+            raise RuntimeError(f"branch outside gate at {off:#x}")
+    expected_literals = [(4096 + i * 8, int(i >= 8)) for i in range(12)]
+    expected_literals += [(4192, 0)] * 3 + [(4192, 1)]  # DAIF and SP rules
+    if sorted(literals) != expected_literals:
+        raise RuntimeError(f"unexpected literal offsets or registers: {literals}")
+    print("PASS gate direct targets, 12 guest-only literals and 4 guarded rule reads", flush=True)
+    words = struct.unpack("<1024I", code)
+    clear, restore = 0x9247f800, 0xb2480000  # AND X0, ~E0PD1; ORR X0, E0PD1
+    detach = (0x9273f800, 0xd5182020, 0xd5033fdf, 0xd503369f,
+              0xd508871f, 0xd503379f, 0xd5033fdf)  # empty TTBR1, ISB, DSB/TLBI/DSB/ISB
+    tcr_sync = (0xd5182040, 0xd5033fdf)  # MSR TCR_EL1, X0; ISB
+    if words.count(clear) != 1 or words.count(restore) != 4:
+        raise RuntimeError("missing or extra gate E0PD1 transitions")
+    enter = words.index(clear)
+    if words[enter - 12:enter - 5] != detach or words[enter + 1:enter + 4] != (*tcr_sync, 0xd5182021):
+        raise RuntimeError("E0PD1 clear must lie between detaching host and installing guest TTBR1")
+    for leave, op in enumerate(words):
+        if op == restore and (words[leave - 20:leave - 13] != detach or
+                              words[leave + 1:leave + 6] != (*tcr_sync, 0xd538d080, 0x927cf400, 0xd5182020)):
+            raise RuntimeError("E0PD1 restore must lie between detaching guest and reinstalling host TTBR1")
+    print("PASS gate E0PD1 switches only while TTBR1 is detached", flush=True)
     if ".rela.text" in run(["llvm-readelf", "-r", obj], capture=True):
         raise RuntimeError("unexpected text relocation in EL1 assembly")
     print("PASS aligned 4 KiB gate, 16 hardware vector slots and no text relocations", flush=True)
@@ -172,10 +262,14 @@ def check_symbols(ko, backend):
     native = {"sh_el1_enter", "sh_el1_gate", "sh_shadow_fault"}
     model = {"sh_integer", "sh_simd", "sh_step", "sh_exclusive"}
     history = {"sh_call_asm3", "sh_enter_guest", "sh_vectors"}
-    if backend == "legacy":
-        valid = "sh_call_asm3" in names and names.isdisjoint(native | model)
-    elif backend == "el1":
+    if backend == "el1":
         check_gate(ko.parent / "entry.o")
+        table = [line.split() for line in run(["llvm-nm", "-S", ko], capture=True).splitlines()
+                 if re.search(r" sh_a64_(root|nodes|guard)(?:\.|$)", line)]
+        if len(table) != 3 or any(t[2] != "r" for t in table) or {t[3] for t in table} != {
+                "sh_a64_root", "sh_a64_nodes", "sh_a64_guard"}:
+            raise RuntimeError(f"expected one read-only A64 table, got {table}")
+        print(f"PASS one read-only A64 table, {sum(int(t[1], 16) for t in table)} bytes", flush=True)
         valid = native <= names and names.isdisjoint(history | model)
         if "sh_gki_init" in names:
             functions = {"migrate_disable", "migrate_enable", "mmu_interval_notifier_insert",
@@ -191,23 +285,33 @@ def check_symbols(ko, backend):
         raise RuntimeError(f"wrong objects linked into {backend} module {ko}")
 
 
+def check_window(args, module):
+    run([*args, "EL1KVM_WINDOW_ONLY=1", "hyp_window.o", "entry.o"])
+    expected = ({"sh_hyp_scan_words", "sh_hyp_decode"},
+                {"sh_el1_enter", "sh_el1_gate", "sh_el1_gate_end"})
+    for name, symbols in zip(("hyp_window.o", "entry.o"), expected):
+        obj = module / name
+        found = {line.split()[-1] for line in run(
+            ["llvm-nm", "-g", "--defined-only", obj], capture=True).splitlines() if line.strip()}
+        imports = run(["llvm-nm", "-u", obj], capture=True).strip()
+        if found != symbols or imports:
+            raise RuntimeError(f"unexpected window symbols in {name}: {found}, imports: {imports}")
+    print("PASS headless window objects, no external symbols or device frontend", flush=True)
+
+
 def kernel(work, reference, backend):
-    legacy = backend == "legacy"
     module = work / (backend + "-build")
     module.mkdir()
-    sources = module_sources(backend)
-    if legacy:
-        sources.extend(["legacy/main.c", "vec.S"])
-        sources.extend(p.relative_to(ROOT) for p in (ROOT / "kr").rglob("*")
-                       if p.suffix in {".h", ".c", ".S"})
-    for src in sources:
+    for src in module_sources(backend):
         (module / src).parent.mkdir(exist_ok=True, parents=True)
         shutil.copyfile(ROOT / src, module / src)
     shutil.copyfile(ROOT / "tests/abi.c", module / "abi.c")
     args = ["make", "-C", KDIR, "-j2", f"M={module}", "ARCH=arm64", "LLVM=1",
-            "CONFIG_DEBUG_INFO_BTF_MODULES=", f"EL1KVM_LEGACY={int(legacy)}"]
+            "CONFIG_DEBUG_INFO_BTF_MODULES="]
     if backend == "reference":
         args.append("EL1KVM_BACKEND=reference")
+    if backend == "el1":
+        check_window(args, module)
     # Deliberately test the Kbuild default for EL1.
     run([*args, "modules"])
     ko = module / "el1kvm.ko"
@@ -216,35 +320,97 @@ def kernel(work, reference, backend):
     if f"vermagic={release} " not in info:
         raise SystemExit(f"unexpected vermagic in {ko}")
     check_symbols(ko, backend)
-    if not legacy:
-        run([*args, "abi.o"])
-        check_abi(reference, module / "abi.o", f"Kbuild {backend}")
+    run([*args, "abi.o"])
+    check_abi(reference, module / "abi.o", f"Kbuild {backend}")
     print(f"PASS {module.name}, {ko.stat().st_size} bytes, vermagic {release}, BTF disabled",
           flush=True)
+    if backend == "el1":
+        # The optional gate timestamps have their own assembly/C layout.
+        # Retain the exact default image: Kbuild replaces ko below.
+        shutil.copyfile(ko, work / "el1kvm-default.ko")
+        timing = ["EL1KVM_TIMING=1", "EL1KVM_DECODE_CACHE=1", "EL1KVM_LOCAL_TIMER=1"]
+        run([*args, *timing, "modules"])
+        check_symbols(ko, backend)
+        print("PASS EL1 shadow timing build, decode cache, local timer and gate layout", flush=True)
+        # Archived with the ghost page-table build options in el1kvm/Makefile.
+        # run([*args, *timing, "EL1KVM_GHOST_AUDIT=1", "modules"])
+        # check_symbols(ko, backend)
+        # run([*args, "EL1KVM_GHOST_LEAF=1", "modules"])
+        # check_symbols(ko, backend)
+
+
+def export_candidate(work, out, reference, args):
+    def digest(path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    ko = work / "el1kvm-default.ko"
+    modinfo = run(["llvm-readelf", "-p", ".modinfo", ko], capture=True)
+    notes = run(["llvm-readelf", "-n", ko], capture=True)
+    build_id, = re.findall(r"Build ID:\s+([0-9a-f]+)", notes)
+    vermagic, = re.findall(r"vermagic=(.+)", modinfo)
+    kernel_files = (".config", "Module.symvers", "include/generated/utsrelease.h")
+    crc_count = 0
+    if 'modversions' in vermagic.split():
+        section = work / 'candidate.versions'
+        # An explicit output prevents objcopy from rewriting the artifact.
+        run(['llvm-objcopy', '--dump-section', f'__versions={section}', ko,
+             work / 'candidate.dump-copy.ko'])
+        versions = {name.split(b'\0', 1)[0].decode(): crc
+                    for crc, name in struct.iter_unpack('<Q56s', section.read_bytes())}
+        if 'module_layout' not in versions:
+            raise SystemExit('CONFIG_MODVERSIONS candidate has no module_layout CRC; check modpost')
+        expected = {name: int(crc, 16)
+                    for crc, name, *_ in (line.split() for line in (KDIR / 'Module.symvers').read_text().splitlines()
+                                          if line.strip())}
+        if any(expected.get(name) != crc for name, crc in versions.items()):
+            raise SystemExit('candidate symbol CRCs do not match the build DDK Module.symvers')
+        crc_count = len(versions)
+    manifest = {
+        "build_id": build_id, "vermagic": vermagic.strip(), "module_sha256": digest(ko),
+        "symbol_crc_count": crc_count,
+        "uapi_abi_sha256": hashlib.sha256(reference).hexdigest(),
+        "verification": {"kernel": args.kernel, "sanitize": args.sanitize,
+                         "qemu_run": args.qemu_run},
+        "ddk_files": {name: digest(KDIR / name) for name in kernel_files},
+        "sources": {str(name): digest(work / "el1-build" / name)
+                    for name in sorted(map(Path, module_sources("el1")))},
+    }
+    out.mkdir()  # Existing results must not be overwritten.
+    shutil.copyfile(ko, out / "el1kvm.ko")
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    print(f"PASS exported default module {build_id} ({crc_count} symbol CRCs) to {out}", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--exhaustive-a64", action="store_true", help="count all 2^32 C decoder results")
     parser.add_argument("--sanitize", action="store_true", help="enable Clang ASan and UBSan")
     parser.add_argument("--kernel", action="store_true", help="check isolated DDK build and ABI")
-    parser.add_argument("--legacy", action="store_true", help="also compile original EL1 experiment")
     parser.add_argument("--qemu", action="store_true", help="paused QEMU initialization, no RUN")
     parser.add_argument("--qemu-run", action="store_true",
                         help="also compare bundled test images under the C interpreter and QEMU TCG")
+    parser.add_argument("--artifacts", type=Path, help="export the checked default EL1 module to a new directory")
     args = parser.parse_args()
+    if args.artifacts and (not args.kernel or args.artifacts.exists()):
+        parser.error("--artifacts requires --kernel and a new directory")
     with tempfile.TemporaryDirectory(prefix="el1kvm-check-") as temp:
         work = Path(temp).resolve()
         os.environ["TMPDIR"] = str(work)
+        sys.dont_write_bytecode = True
+        import check_a64
+        check_a64.check(work, CLANG, run, args.exhaustive_a64)
         reference = offline(work, args.sanitize)
         if args.qemu or args.qemu_run:
             sys.dont_write_bytecode = True
             from check_qemu import qemu_suite
             qemu_suite(work, CLANG, run, args.qemu_run)
-        if args.kernel or args.legacy:
+            if args.qemu_run:
+                run([sys.executable, 'tests/check_stage1_contract.py'])
+        if args.kernel:
             kernel(work, reference, "el1")
             kernel(work, reference, "reference")
-        if args.legacy:
-            kernel(work, reference, "legacy")
+            if args.artifacts:
+                export_candidate(work, args.artifacts.resolve(), reference, args)
         print("PASS ABI SHA-256", hashlib.sha256(reference).hexdigest())
 
 

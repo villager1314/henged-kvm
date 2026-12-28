@@ -141,7 +141,8 @@ static void test_compiler(void)
 		set64(fd, X(1), 0x100000008ULL);
 		if (i < 9) {
 			set64(fd, PSTATE, 0);
-			assert(!IO(fd, KVM_RUN, 0) && run->exit_reason == KVM_EXIT_INTERNAL_ERROR);
+			check_el0_fault(fd, run, code, CODE, i == 6 ? 1U << 25 :
+					i == 7 ? 0x6232d045 : 0x6232d004);
 			assert(!get64(fd, PSTATE) && get64(fd, PC) == CODE);
 			set64(fd, PSTATE, 0x3c5);
 		}

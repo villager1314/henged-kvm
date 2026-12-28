@@ -110,7 +110,7 @@ def check_trace(log, image, serial, ioeventfd=True):
     require(any(r["gpa"] == 0x40000000 and r["size"] == 64 << 20
                 for r in calls("SET_USER_MEMORY_REGION")), "virt RAM was not registered")
     regs = calls("GET_REG_LIST")
-    require([(r["n"], r["ret"]) for r in regs[:2]] == [(165, -errno.E2BIG), (165, 0)],
+    require([(r["n"], r["ret"]) for r in regs[:2]] == [(174, -errno.E2BIG), (174, 0)],
             f"incomplete two-phase register enumeration: {regs}")
     require(calls("SET_ONE_REG") and calls("GET_ONE_REG"), "no register synchronization")
     require(calls("SET_VCPU_EVENTS") and calls("GET_VCPU_EVENTS"), "no vCPU event synchronization")
@@ -284,14 +284,14 @@ def launch(case, qemu, adapter, data=None, *, uart=None, incoming=False, ioevent
     if data and data.name == "block.bin":
         disk = case / "sectors.raw"
         disk.write_bytes(DISK)
-        device = "virtio-blk-device,drive=vd,bus=virtio-mmio-bus.0"
+        block_device = "virtio-blk-device,drive=vd,bus=virtio-mmio-bus.0"
         if ioeventfd:
             args += ["-object", "iothread,id=io0"]
-            device += ",iothread=io0"
+            block_device += ",iothread=io0"
         else:
             args += ["-global", "virtio-mmio.ioeventfd=false"]
         args += ["-global", "virtio-mmio.force-legacy=false",
-                 "-drive", f"if=none,id=vd,format=raw,readonly=on,file={disk}", "-device", device]
+                 "-drive", f"if=none,id=vd,format=raw,readonly=on,file={disk}", "-device", block_device]
     if data or incoming:
         args += ["-no-reboot", "-no-shutdown"]
         if uart is None:
@@ -450,7 +450,7 @@ def drive(work, qemu, adapter, image=None, *, ioeventfd=True):
     if adapter:
         check_trace(log.read_text(), image, serial, ioeventfd)
     if not image:
-        print(f"PASS QEMU {version} paused, prelaunch, 1 ARM64 vCPU, 165 regs, no RUN", flush=True)
+        print(f"PASS QEMU {version} paused, prelaunch, 1 ARM64 vCPU, 174 regs, no RUN", flush=True)
         return
     result = check_results(image, words, serial, bool(adapter))
     print(f"PASS QEMU {mode}, {result}, guest-shutdown", flush=True)
@@ -523,7 +523,10 @@ def wait_migration(qmp, state="completed", progress=0):
         ram = result.get("ram", {})
         if result.get("status") == state and ram.get("total", 0) - ram.get("remaining", 0) >= progress:
             return result
-        require(result.get("status") not in {"pre-switchover", "completed"},
+        # migrate-continue wakes the migration thread asynchronously. The
+        # first poll may still see the pause we just acknowledged.
+        require(result.get("status") != "completed" and
+                (result.get("status") != "pre-switchover" or state == "completed"),
                 f"missed migration state {state}: {result}")
         time.sleep(0.005)
     raise RuntimeError(f"migration did not reach {state}")

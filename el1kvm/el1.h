@@ -18,26 +18,26 @@
 #define SH_FAR           40
 #define SH_FPEN          48
 #define SH_FAST          56
-#define SH_TICKS         64
-#define SH_BR_BASE       0x600
-#define SH_BLR_BASE      0x620
-#define SH_IC_BASE       0x640
-#define SH_DAIF_READ     0x660
-#define SH_DAIF_WRITE    0x680
-#define SH_DAIF_IMM      0x6a0
-#define SH_TLS_READ      0x6c0
-#define SH_SP_READ       0x6e0
-#define SH_SCTLR_READ    0x700
-#define SH_TLBI_BASE     0x720
-#define SH_CNTVCT_READ   0x740
+#define SH_GUEST_ALIGN   64
+#define SH_TICKS         72
+#include "markers.h"
 #define SH_TLBI_VPN_BITS 44  /* operand[43:0] = VA[55:12] */
 #define SH_LITERAL_TLS   4096
 #define SH_LITERAL_SP    4104
 #define SH_LITERAL_SCTLR 4112
-#define SH_LITERAL_TLBI_FIRST 4120
-#define SH_LITERAL_TLBI_END   4128
-#define SH_LITERAL_CNT_BASE  4136
-#define SH_LITERAL_CNT_LIMIT 4144
+#define SH_LITERAL_CPACR 4120
+#define SH_LITERAL_MPIDR 4128
+#define SH_LITERAL_USER_TLS 4136
+#define SH_LITERAL_RO_TLS   4144
+#define SH_LITERAL_CONTEXT  4152
+#define SH_LITERAL_TLBI_FIRST 4160
+#define SH_LITERAL_TLBI_END   4168
+#define SH_LITERAL_CNT_BASE  4176
+#define SH_LITERAL_CNT_LIMIT 4184
+#define SH_LITERAL_RULES     4192
+#define SH_RULE_DAIF         0 /* vCPU may access its virtual DAIF this window */
+#define SH_RULE_SP_READ      1 /* EL1h: SP_EL0 is inactive and snapshotted */
+#define SH_RULE_DAIF_WRITE   2 /* authorized DAIF update may retire in gate */
 #define SH_WINDOW_BITS   38
 #define SH_GATE_BITS     39
 #define SH_VA_BITS       48
@@ -67,9 +67,10 @@
 #include <linux/wait.h>
 #include <linux/xarray.h>
 #include "execute.h"
+#include "hyp_window.h"
+#include "a64_cache.h"
 
 #define SH_VA_LIMIT (1ULL << SH_WINDOW_BITS)
-#define SH_MARKER   0xd42a6900U /* BRK with private immediate */
 
 #define SH_UPPER_BASE (~((1ULL << SH_VA_BITS) - 1))
 
@@ -78,13 +79,6 @@ static inline bool sh_guest_va(u64 va)
 	return (va < (1ULL << SH_VA_BITS) && (va >> 30) != (SH_GATE_VA >> 30)) ||
 	       va >= SH_UPPER_BASE;
 }
-
-struct sh_exchange {
-	u64 root, upper, sp, state, esr, far, fpen, fast;
-#ifdef SH_TIMING
-	u64 ticks;
-#endif
-};
 
 struct sh_watch {
 	struct mmu_interval_notifier interval;
@@ -95,26 +89,36 @@ struct sh_watch {
 /* A private zero-filled page with only guest values. Keep host pointers
  * and other VM state out of the read-only EL1 literal mapping. */
 struct sh_literals {
-	u64 tls, sp_el0, sctlr;
+	u64 tls, sp_el0, sctlr, cpacr, mpidr, user_tls, ro_tls, contextidr;
 	u64 tlbi_first, tlbi_end; /* guest VPNs, end exclusive */
 	u64 cnt_base, cnt_limit; /* guest CNTVCT and exclusive delta in guest ticks */
+	u64 rules; /* bounded gate actions only, no pointers */
 };
 
 /* KPTI, software PAN and EL0/EL1 transitions repeatedly alternate
- * between a small set of roots. A view belongs to one complete pair
- * of guest TTBRs (including ASIDs) and one privilege level. */
+ * between a small set of roots. Tag views by the guest translation regime
+ * as well as the TTBRs and privilege, including after ONE_REG writes. */
 #define SH_VIEWS 8
 struct sh_view {
 	/* The transition page detaches TTBR1 using an aligned pair. */
 	u64 *root, *empty, *upper;
-	u64 ttbr0, ttbr1, last_used;
+	u64 ttbr0, ttbr1, tcr, sctlr, mair, last_used;
 	struct xarray bindings;
+	/* Conservative block provenance, cleared only with the whole view. */
+	u64 l1_blocks, l2_blocks[8];
 #ifdef SH_TIMING
 	struct sh_window *owner;
 #endif
 	unsigned int tables; /* includes the three roots and the gate path */
 	bool lower, high, valid;
 };
+
+static inline bool sh_view_matches(const struct sh_view *v, const struct sh_cpu *cpu, bool lower)
+{
+	return v && v->valid && v->lower == lower && v->ttbr0 == cpu->sys.ttbr0 &&
+	       v->ttbr1 == cpu->sys.ttbr1 && v->tcr == cpu->sys.tcr &&
+	       v->sctlr == cpu->sys.sctlr && v->mair == cpu->sys.mair;
+}
 
 struct sh_window {
 	struct sh_cpu *cpu;
@@ -126,6 +130,9 @@ struct sh_window {
 	unsigned int last_cpu;
 	bool native_zva;
 	u64 entry_hint; /* IC page, empty TLBI range or CNTVCT poll, one entry only */
+#ifdef SH_DECODE_CACHE
+	struct sh_decode_cache decode;
+#endif
 };
 
 /* window_lock protects the task from publication until detach. A task
@@ -142,6 +149,9 @@ struct sh_el1 {
 	struct sh_window *windows[SH_MAX_VCPUS];
 	/* Snapshots, reverse mappings and pins span every vCPU and view. */
 	struct xarray frames, backing;
+#ifndef SH_GHOST_LEAF
+	struct xarray table_pages; /* unpinned descriptor IPAs in the baseline */
+#endif
 	struct hlist_head executable; /* one node per clone with at least one live alias */
 	unsigned long pins, clones; /* per unique backing page, under VM mutex */
 #ifdef SH_TIMING
@@ -153,6 +163,19 @@ struct sh_el1 {
 	u64 notifier_calls, notifier_hits, notifier_stale;
 	u64 notifier_clear, notifier_unmap, notifier_protect;
 	u64 pin_retries, pin_stale;
+#ifdef SH_GHOST_AUDIT
+	/* VM mutex only. The cross-epoch sample holds no pointer or PFN. */
+	u64 gpt_epoch, gpt_verified, gpt_alias, gpt_mismatch, gpt_stale;
+	u64 sample_epoch, sample_gfn;
+#ifdef SH_GHOST_LEAF
+	u64 gpt_published, gpt_retries;
+	u64 gpt_tables, gpt_reprotected, gpt_str, gpt_native;
+	u64 gpt_desc_reads, gpt_table_aliases;
+	u64 gpt_view_epoch, gpt_dormant, gpt_rearmed, gpt_dormant_writes;
+	u64 gpt_swap, gpt_cas, gpt_failed, gpt_zva, gpt_stlr, gpt_cas32, gpt_sub32;
+	u64 gpt_stlr_small;
+#endif
+#endif
 	struct sh_watch watch[SH_MEMSLOTS];
 	raw_spinlock_t window_lock;
 	struct sh_runner runners[SH_MAX_VCPUS];
@@ -162,12 +185,14 @@ struct sh_el1 {
 };
 
 extern const u8 sh_el1_gate[], sh_el1_gate_end[];
-int sh_el1_enter(struct kvm_regs *regs, struct sh_exchange *x);
 void sh_select_view(struct sh_window *e, const struct sh_cpu *cpu, bool lower);
 int sh_shadow_ic(const struct sh_vm *vm, struct sh_cpu *cpu, u32 insn);
 void sh_shadow_asid(const struct sh_vm *vm, struct sh_cpu *cpu, u64 operand, bool broadcast);
 void sh_shadow_unmap(const struct sh_vm *vm, struct sh_cpu *cpu, u64 operand, bool broadcast);
-int sh_shadow_fault(const struct sh_vm *vm, struct sh_cpu *cpu, struct kvm_run *run,
+/* The mapper has not retired the instruction. The caller decides how
+ * to handle a data access that cannot use a native shadow mapping. */
+#define SH_SHADOW_DECODE (SH_YIELD + 1)
+int sh_shadow_fault(const struct sh_vm *vm, struct sh_cpu *cpu,
 		    enum sh_access access, u64 va);
 bool sh_shadow_mixed(struct sh_window *w, u64 far);
 int sh_shadow_word(const struct sh_vm *vm, struct sh_cpu *cpu, u32 *insn);

@@ -2,6 +2,11 @@
 #ifndef SH_KVM_UAPI_H
 #define SH_KVM_UAPI_H
 
+/* Reject stale KCFLAGS as well as the retired Kbuild options. */
+#if defined(SH_GHOST_LEAF) || defined(SH_GHOST_AUDIT)
+#error "Ghost page-table experiments are archived; see el1kvm/Makefile"
+#endif
+
 #ifdef __KERNEL__
 #include <linux/types.h>
 #include <uapi/linux/kvm.h>
@@ -15,6 +20,7 @@
 
 #define SH_MAX_VCPUS 8
 #define SH_MPIDR ARM64_SYS_REG(3, 0, 0, 0, 5)
+#define SH_MPIDR_BASE 0x80000000ULL /* Aff0 is the vCPU ID */
 #define SH_MEMSLOTS 8
 #define SH_DIRTY_CAPS (KVM_DIRTY_LOG_MANUAL_PROTECT_ENABLE | KVM_DIRTY_LOG_INITIALLY_SET)
 #define SH_IPA_BITS 40
@@ -22,6 +28,10 @@
 #define SH_CNTFRQ 24000000U
 #define SH_COUNTER_WINDOW 512U /* exclusive guest delta, 9 bits in the gate */
 #define SH_COUNTER_GUARD 64U
+#define SH_OSLSR_MODEL (1U << 3)
+#define SH_OSLSR_LOCK (1U << 1)
+#define SH_CCSIDR_L1 ((127U << 13) | (3U << 3) | 2) /* 128 sets, 4 ways, 64 bytes */
+#define SH_CCSIDR_ID (KVM_REG_ARM64 | KVM_REG_SIZE_U32 | KVM_REG_ARM_DEMUX | KVM_REG_ARM_DEMUX_ID_CCSIDR)
 #define SH_DCZID 4U /* DC ZVA permitted, 4 << 4 = 64 bytes */
 
 struct sh_ioevent {
@@ -41,6 +51,18 @@ struct sh_vm_stats {
 	__u64 el1_notifier_calls, el1_notifier_hits, el1_notifier_stale;
 	__u64 el1_notifier_clear, el1_notifier_unmap, el1_notifier_protect;
 	__u64 el1_pin_retries, el1_pin_stale;
+#ifdef SH_GHOST_AUDIT
+	__u64 el1_gpt_verified, el1_gpt_alias, el1_gpt_mismatch;
+	__u64 el1_gpt_epochs, el1_gpt_stale;
+#ifdef SH_GHOST_LEAF
+	__u64 el1_gpt_published, el1_gpt_retries;
+	__u64 el1_gpt_tables, el1_gpt_reprotected, el1_gpt_str, el1_gpt_native;
+	__u64 el1_gpt_desc_reads, el1_gpt_table_aliases;
+	__u64 el1_gpt_dormant, el1_gpt_rearmed, el1_gpt_dormant_writes;
+	__u64 el1_gpt_swap, el1_gpt_cas, el1_gpt_failed, el1_gpt_zva;
+	__u64 el1_gpt_stlr, el1_gpt_cas32, el1_gpt_sub32, el1_gpt_stlr_small;
+#endif
+#endif
 #endif
 };
 
@@ -59,6 +81,9 @@ struct sh_cpu_stats {
 	__u64 el1_contended_ns, el1_wake_ns, el1_wait_lock_ns, el1_resume_ns, el1_ic_all_ns;
 	__u64 el1_view_clear_ns, el1_walk_ns, el1_bind_ns, el1_compare_ns;
 	__u64 el1_relocks, el1_contended, el1_wait_wakes;
+	__u64 el1_decode_hits, el1_decode_misses;
+	__u64 el1_cntpct_reads, el1_cntvct_reads, el1_timer_reads, el1_local_timer;
+	__u64 el1_virt_gicc, el1_virt_gicd, el1_virt_iar, el1_virt_eoir;
 	__u64 el1_view_hits, el1_view_misses, el1_view_evictions, el1_view_clears;
 	__u64 el1_view_unbinds, el1_view_resets, el1_tlbi_asid, el1_tlbi_vmalle1;
 	__u64 el1_sctlr_writes, el1_tcr_writes, el1_fetch_upper, el1_fetch_el0;
@@ -72,7 +97,7 @@ struct sh_cpu_stats {
 	__u64 instructions;
 #endif
 	__u64 mmio_exit_user, mmio_exit_kernel;
-	__u64 hvc_exit_stat, wfi_exit_stat, timer_notifications;
+	__u64 hvc_exit_stat, wfi_exit_stat, wfe_exit_stat, timer_notifications;
 	__u64 irq_injections, fiq_injections, system_events, emulation_failures;
 	__u64 stage1_faults, svc_exceptions;
 #ifdef SH_EL1
@@ -124,10 +149,19 @@ struct sh_timer {
 	__u32 ctl;
 };
 
-/* Only guest page numbers are cached, never addresses in the VMM. */
+/* Cached IPA page and its three-bit AttrIndx, never an address in the VMM. */
 struct sh_translation {
-	__u64 tag, page;
+	__u64 tag, page_attr;
 };
+
+/* One pair of comparators of each kind, entirely virtual. */
+#define SH_DEBUG_FIRST ARM64_SYS_REG(2, 0, 0, 0, 4)
+#define SH_DEBUG_REGS 4
+
+static inline bool sh_debug_control(__u64 id)
+{
+	return id == SH_DEBUG_FIRST + 1 || id == SH_DEBUG_FIRST + 3;
+}
 
 /* State belongs to this vCPU. Never alias the native experiment's ledger. */
 struct sh_cpu {
@@ -137,7 +171,8 @@ struct sh_cpu {
 		__u64 tpidr_el0, tpidrro_el0, tpidr_el1, contextidr;
 		__u64 esr, far, csselr, par, afsr0, afsr1, amair;
 		__u64 cntkctl;
-		__u64 mdscr, oslar, osdlr;
+		__u64 mdscr, mdccint, oslsr, actlr;
+		__u64 debug[SH_DEBUG_REGS]; /* BVR0, BCR0, WVR0, WCR0 */
 	} sys;
 	struct {
 		struct sh_translation entries[3][8]; /* fetch, load and store */
@@ -155,6 +190,8 @@ struct sh_cpu {
 		bool valid;
 	} exclusive;
 	bool stopped, waiting, serror_pending, vector_pending;
+	bool event_pending; /* SEV/SEVL and CNTVCT event latch, protected by the VM mutex */
+	__u64 event_sample; /* last sampled host tick for CNTKCTL event generation */
 	bool timer_changed; /* reconsider the pinned deadline after a guest timer write */
 
 	/* Everything from here survives INIT and PSCI CPU_ON. */
@@ -184,6 +221,9 @@ static inline __u64 sh_psci_version(const struct sh_cpu *cpu)
 		PSCI_VERSION(0, 2) : PSCI_VERSION(0, 1);
 }
 
+/* Offline userspace UAPI headers do not all export the PSTATE.IL bit. */
+#define SH_PSTATE_IL (1U << 20)
+
 static inline bool sh_valid_pstate(__u64 state)
 {
 	switch (state & (PSR_MODE32_BIT | PSR_MODE_MASK)) {
@@ -196,8 +236,32 @@ static inline bool sh_valid_pstate(__u64 state)
 	}
 }
 
+/* MMFR0 declares no mixed-endian support. Both guest SCTLR writes and
+ * ONE_REG writes must leave the fixed little-endian fields clear. */
+#define SH_SCTLR_ENDIAN (3ULL << 24)
+static inline __u64 sh_sctlr_value(__u64 value)
+{
+	return value & ~SH_SCTLR_ENDIAN;
+}
+
+/* The virtual CPU exposes the base Generic Timer, not ECV or NV. */
+#define SH_CNTKCTL_MASK 0x3ffULL
+
+#define SH_ALIGN_A    (1U << 1)
+#define SH_ALIGN_SA   (1U << 3)
+#define SH_ALIGN_SA0  (1U << 4)
+#define SH_FSC_ALIGNMENT 0x21U
+
+static inline unsigned int sh_guest_alignment(const struct sh_cpu *cpu)
+{
+	unsigned int align = cpu->sys.sctlr & (SH_ALIGN_A | SH_ALIGN_SA | SH_ALIGN_SA0);
+
+	/* With stage 1 disabled the guest's data accesses use Device memory. */
+	return align | ((cpu->sys.sctlr & 1) ? 0 : SH_ALIGN_A);
+}
+
 enum sh_access { SH_FETCH, SH_LOAD, SH_STORE };
-enum sh_step_result { SH_EXIT, SH_ADVANCE, SH_BRANCH, SH_TRAP };
+enum sh_step_result { SH_EXIT, SH_ADVANCE, SH_BRANCH, SH_TRAP, SH_YIELD };
 
 /* 0 for a RAM hit, SH_TRAP for a guest exception, -ENOENT for data MMIO.
  * On an MMIO miss only the translated IPA is exposed to the VMM.
@@ -205,6 +269,12 @@ enum sh_step_result { SH_EXIT, SH_ADVANCE, SH_BRANCH, SH_TRAP };
 int sh_access_guest(const struct sh_vm *vm, struct sh_cpu *cpu, enum sh_access access,
 		    __u64 va, __u64 *ipa, void *buf, unsigned int size);
 int sh_undefined(struct sh_cpu *cpu);
+int sh_illegal_state(struct sh_cpu *cpu);
+int sh_pc_alignment(struct sh_cpu *cpu);
+int sh_sp_alignment(struct sh_cpu *cpu);
+int sh_breakpoint(struct sh_cpu *cpu, __u16 comment);
+int sh_fp_trap(struct sh_cpu *cpu);
+int sh_wfx_trap(struct sh_cpu *cpu, bool wfe);
 int sh_sys64_trap(struct sh_cpu *cpu, __u32 insn);
 void sh_take_svc(struct sh_cpu *cpu, __u16 imm);
 int sh_memory_abort(struct sh_cpu *cpu, enum sh_access access, __u64 va,
@@ -216,7 +286,10 @@ __u64 sh_timer_levels(const struct sh_cpu *cpu);
 __u64 sh_timer_deadline_ns(const struct sh_cpu *cpu, __u64 ns, __u64 end);
 __u64 sh_counter_limit(const struct sh_cpu *cpu, __u64 *base);
 __u64 sh_idle_deadline_ns(const struct sh_cpu *cpu, const struct kvm_run *run);
-int sh_timer_reg(struct sh_cpu *cpu, __u64 id, bool write, __u64 *value, bool guest);
+void sh_timer_event_poll(struct sh_cpu *cpu);
+void sh_timer_set_cntkctl(struct sh_cpu *cpu, __u64 value);
+int sh_timer_reg(const struct sh_vm *vm, struct sh_cpu *cpu, __u64 id,
+		 bool write, __u64 *value, bool guest);
 bool sh_fixed_sysreg(const struct sh_cpu *cpu, __u64 id, __u64 *value);
 long sh_device_query(unsigned int cmd, unsigned long arg, unsigned long page_size);
 int sh_vm_init(struct sh_vm *vm, unsigned long type);

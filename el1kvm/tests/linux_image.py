@@ -40,7 +40,7 @@ def build_linux(out):
     return kernel
 
 
-def install_busybox(root, binary):
+def copy_busybox(root, binary):
     """Copy a local static AArch64 executable into the guest, without running it on the host."""
     require(binary.is_file() and 64 <= binary.stat().st_size < 8 << 20, "invalid BusyBox file size")
     data = binary.read_bytes()
@@ -55,6 +55,10 @@ def install_busybox(root, binary):
     target.write_bytes(data)
     target.chmod(0o755)
     print(f"Guest BusyBox SHA-256 {digest(target)}", flush=True)
+
+
+def install_busybox(root, binary):
+    copy_busybox(root, binary)
     for name in ("proc", "tmp"):
         (root / name).mkdir()
     shutil.copyfile(EFI / "busybox.sh", root / "etc/busybox.sh")

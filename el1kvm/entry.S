@@ -13,9 +13,9 @@
 .type sh_el1_enter, %function
 sh_el1_enter:
 #ifdef SH_TIMING
-#define SH_STACK_SIZE 288
+#define SH_STACK_SIZE 304
 #else
-#define SH_STACK_SIZE 272
+#define SH_STACK_SIZE 288
 #endif
 	sub sp, sp, #SH_STACK_SIZE
 	mrs x4, pan
@@ -55,10 +55,12 @@ sh_el1_enter:
 	stp x4, x5, [sp, #240]
 
 	/* Break the old low mapping before installing the private root. */
-	/* Bit 2 is free in the aligned host TTBR1. Remember TBI1 while
-	 * using TPIDR_EL1 as private transition scratch (preserve CnP). */
+	/* Keep TBI1 and E0PD1 in free bits of the aligned host TTBR1
+	 * while using TPIDR_EL1 as transition scratch (preserve CnP). */
 	ubfx x6, x3, #38, #1
 	orr x2, x2, x6, lsl #2
+	ubfx x6, x3, #56, #1
+	orr x2, x2, x6, lsl #3
 	msr tpidr_el1, x2
 	bic x5, x5, #0x1000
 	msr ttbr0_el1, x5
@@ -78,6 +80,26 @@ sh_el1_enter:
 	msr ttbr0_el1, x2
 	isb
 
+	/* Only override A, SA and SA0, never host cache or MMU controls.
+	 * The fast guest paths need the architectural checks on TLB hits. */
+	mrs x2, sctlr_el1
+	str x2, [sp, #272]
+	ldr x3, [x1, #SH_GUEST_ALIGN]
+	mov x4, #0x1a
+	eor x3, x3, x2
+	and x3, x3, x4
+	str x3, [sp, #280]
+	cbz x3, .Lalignment_set
+	eor x2, x2, x3
+	msr sctlr_el1, x2
+	isb
+.Lalignment_set:
+	ldr x4, [sp, #240]
+	/* CPACR is fixed throughout one entry. When guest access traps,
+	 * the saved FP bank stays authoritative until FP is re-enabled.
+	 * Keep the host NEON ownership protocol and CPACR barriers. */
+	ldr x5, [x1, #SH_FPEN]
+	cbz x5, .Lset_fpen
 	add x2, x0, #SH_REG_FP
 	ldp q0, q1, [x2, #0]
 	ldp q2, q3, [x2, #32]
@@ -99,9 +121,9 @@ sh_el1_enter:
 	ldr w3, [x0, #SH_REG_FPCR]
 	msr fpsr, x2
 	msr fpcr, x3
-	ldr x2, [x1, #SH_FPEN]
+.Lset_fpen:
 	bic x4, x4, #(3 << 20)
-	orr x4, x4, x2
+	orr x4, x4, x5
 	msr cpacr_el1, x4
 	/* Carry the packed virtual mask and page hint across the root switch.
 	 * FAR is saved above and is overwritten normally by a memory abort. */
@@ -139,7 +161,7 @@ sh_el1_enter:
 	/* Bracket the guest and the gate while the host stack is available. */
 	isb
 	mrs x0, cntvct_el0
-	str x0, [sp, #272]
+	str x0, [sp, #288]
 #endif
 	ldr x0, [sp, #248]
 	clrex
@@ -150,8 +172,16 @@ sh_el1_enter:
 #ifdef SH_TIMING
 	isb
 	mrs x1, cntvct_el0
-	str x1, [sp, #280]
+	str x1, [sp, #296]
 #endif
+	/* Only the aligned host stack has been used since restoring TTBR1.
+	 * Restore SCTLR before returning to the ordinary host context. */
+	ldr x1, [sp, #280]
+	cbz x1, .Lalignment_restored
+	ldr x1, [sp, #272]
+	msr sctlr_el1, x1
+	isb
+.Lalignment_restored:
 	/* x0 is the vector kind. x1 is available as scratch. */
 	ldr x1, [sp, #248]
 	bic x1, x1, #0x1000
@@ -192,6 +222,9 @@ sh_el1_enter:
 	stp x2, x3, [x1, #0]
 	mrs x2, elr_el1
 	str x2, [x1, #SH_REG_PC]
+	ldr x4, [sp, #8]
+	ldr x2, [x4, #SH_FPEN]
+	cbz x2, .Lfp_saved
 	mrs x2, fpsr
 	mrs x3, fpcr
 	str w2, [x1, #SH_REG_FPSR]
@@ -213,11 +246,12 @@ sh_el1_enter:
 	stp q26, q27, [x2, #416]
 	stp q28, q29, [x2, #448]
 	stp q30, q31, [x2, #480]
-	ldr x1, [sp, #8]
+.Lfp_saved:
+	mov x1, x4
 	ldr x2, [sp, #264]
 	str x2, [x1, #SH_FAST]
 #ifdef SH_TIMING
-	ldp x2, x3, [sp, #272]
+	ldp x2, x3, [sp, #288]
 	sub x2, x3, x2
 	str x2, [x1, #SH_TICKS]
 #endif
@@ -302,9 +336,6 @@ sh_el1_gate:
 .Lmaint_miss:
 	mrs x1, far_el1
 	b .Lleave_0
-.Lmaint_zero:
-	mrs x0, tpidr_el0
-	b .Lmaint_check
 
 	vector SH_VECTOR_IRQ
 .macro high_target continuation, wide
@@ -325,20 +356,6 @@ sh_el1_gate:
 .Llink_high:
 	high_target .Lset_link, .Lwide_link
 
-.Limm:
-	mrs x0, tpidrro_el0
-	tbnz x0, #SH_PENDING, .Lleave_0
-	msr tpidrro_el0, x1
-	mrs x1, esr_el1
-	tst x1, #16
-	and x1, x1, #15
-	b.ne 1f
-	orr x0, x0, x1, lsl #SH_DAIF_BITS
-	b .Lrestore_x1
-1:
-	bic x0, x0, x1, lsl #SH_DAIF_BITS
-	b .Lrestore_x1
-
 /* The upper root is the second page of an aligned pair. Always detach
  * live guest high mappings and finish TLBI before any host access.
  * Keep X1 (guest) in TPIDRRO only after consuming the fast counters. */
@@ -353,7 +370,7 @@ sh_el1_gate:
 	tlbi vmalle1
 	dsb nsh
 	isb
-	/* Restore T1SZ=25 and the saved TBI1 before reattaching the host. */
+	/* Restore T1SZ=25, TBI1 and E0PD1 with TTBR1 still empty. */
 	mrs x0, tpidr_el1
 	tbz x0, #2, 2f
 	mrs x0, tcr_el1
@@ -366,9 +383,15 @@ sh_el1_gate:
 	orr x0, x0, #(8 << 16)
 	msr tcr_el1, x0
 	isb
+	mrs x0, tpidr_el1
+	tbz x0, #3, 1f
+	mrs x0, tcr_el1
+	orr x0, x0, #(1 << 56)
+	msr tcr_el1, x0
+	isb
 1:
 	mrs x0, tpidr_el1
-	bic x0, x0, #4
+	bic x0, x0, #0xc
 	msr ttbr1_el1, x0
 	isb
 	mrs x0, tpidrro_el0
@@ -379,57 +402,58 @@ sh_el1_gate:
 	br x1
 .endm
 	vector SH_VECTOR_OTHER
-	leave SH_VECTOR_SYNC
 	vector SH_VECTOR_OTHER
-	leave SH_VECTOR_IRQ
 	vector SH_VECTOR_OTHER
-	leave SH_VECTOR_OTHER
 	vector SH_VECTOR_OTHER
-	leave SH_VECTOR_FULL
 
-/* The remaining ten vectors have 30 free instructions apiece following
- * their unconditional branch. Use groups of at most seven registers plus
- * a direct branch across each vector. X0 lives in TPIDR_EL0, X31 is ZR. */
-.macro read_mask regs:vararg
-.irp reg, \regs
-	cmp x0, #\reg
-	b.ne 1f
+/* Each read takes five fixed bit tests. The NZCV from .Lread_value
+ * distinguishes the virtual DAIF count from all other reads. TB[N]Z,
+ * MRS and MSR preserve these flags. Guest NZCV stays in SPSR_EL1.
+ * The X0 case changes the value restored by .Ladvance, XZR discards it. */
+.macro read_reg reg
+.if \reg == 0
+	mrs x0, far_el1
+	msr tpidr_el0, x0
+.elseif \reg != 31
 	mrs x\reg, far_el1
+.endif
 	b .Lread_done
-1:
-.endr
 .endm
-.macro write_mask regs:vararg
-.irp reg, \regs
-	cmp x0, #(SH_DAIF_WRITE + \reg)
-	b.ne 1f
-	ubfx x0, x\reg, #6, #4
-	b .Lwrite_done
+.macro read_pair a, b
+	tbnz w0, #0, 1f
+	read_reg \a
 1:
-.endr
+	read_reg \b
+.endm
+.macro read_four a, b, c, d
+	tbnz w0, #1, 2f
+	read_pair \a, \b
+2:
+	read_pair \c, \d
+.endm
+.macro read_eight a, b, c, d, e, f, g, h
+	tbnz w0, #2, 3f
+	read_four \a, \b, \c, \d
+3:
+	read_four \e, \f, \g, \h
 .endm
 	vector SH_VECTOR_OTHER
 .Lread_select:
-	read_mask 19,20,21,22,23,24,25
-	b .Lread2
+	tbnz w0, #4, .Lread16
+	tbnz w0, #3, .Lread8
+	read_eight 0,1,2,3,4,5,6,7
 	vector SH_VECTOR_OTHER
-.Lread2:
-	read_mask 8,9,10,11,26,27,28
-	b .Lread3
+.Lread8:
+	read_eight 8,9,10,11,12,13,14,15
 	vector SH_VECTOR_SYNC
-.Lread3:
-	read_mask 1,2,3,4,5,6,7
-	b .Lread4
+.Lread16:
+	tbnz w0, #3, .Lread24
+	read_eight 16,17,18,19,20,21,22,23
 	vector SH_VECTOR_IRQ
-.Lread4:
-	read_mask 12,13,14,15,16,17,18
-	b .Lread5
+.Lread24:
+	read_eight 24,25,26,27,28,29,30,31
 	vector SH_VECTOR_OTHER
-.Lread5:
-	read_mask 29,30
 .Lread_done:
-	mrs x0, esr_el1
-	tst x0, #0x180           /* bit 7 for TLS/SP, bit 8 for SCTLR, neither for DAIF */
 	b.ne .Ladvance
 	mrs x0, tpidrro_el0
 	b .Lcount_daif
@@ -458,38 +482,83 @@ sh_el1_gate:
 	bfc x0, #SH_OP_SHIFT, #(SH_DAIF_BITS - SH_OP_SHIFT)
 	b .Lmrs_count
 	vector SH_VECTOR_OTHER
-.Lwrite_select:
-	write_mask 19,20,21,22,23,24,25
-	b .Lwrite2
-	vector SH_VECTOR_OTHER
-.Lwrite2:
-	write_mask 8,9,10,11,26,27,28
-	b .Lwrite3
-	vector SH_VECTOR_OTHER
-.Lwrite3:
-	write_mask 1,2,3,4,5,6,7
-	b .Lwrite4
-	vector SH_VECTOR_OTHER
-.Lwrite4:
-	write_mask 12,13,14,15,16,17,18
-	b .Lwrite5
-	vector SH_VECTOR_OTHER
-.Lwrite5:
-	write_mask 29,30
-	cmp x0, #SH_DAIF_WRITE
-	mrs x0, tpidr_el0
-	ubfx x0, x0, #6, #4
-	csel x0, x0, xzr, eq
 .Lwrite_done:
-	msr far_el1, x0
-	mrs x0, tpidrro_el0
-	tbnz x0, #SH_PENDING, .Lleave_0
-	msr tpidrro_el0, x1
+	/* X1 has been saved in FAR. Do not commit a new mask if a
+	 * pending exception requires the full path to reconsider it. */
+	ldr x1, .Lgate + SH_LITERAL_RULES
+	tbz x1, #SH_RULE_DAIF_WRITE, .Lmaint_miss
+	mrs x1, tpidrro_el0
+	tbnz x1, #SH_PENDING, .Lmaint_miss
+	lsr x0, x0, #6
+	bfi x1, x0, #SH_DAIF_BITS, #4
+	mov x0, x1
 	mrs x1, far_el1
-	bfi x0, x1, #SH_DAIF_BITS, #4
+	b .Lcount_daif
 .Lrestore_x1:
 	mrs x1, tpidrro_el0
 	b .Lcount_daif
+	vector SH_VECTOR_OTHER
+/* Only 0x700..0x7ff reach this code. Each leaf loads one constant
+ * PC-relative offset in the private, read-only, non-executable page.
+ * No guest-supplied address participates in a load. */
+.Lread_sys:
+	mrs x0, esr_el1
+	ubfx x0, x0, #5, #3
+	cmp x0, #1                    /* SH_SP_READ within the literal family */
+	b.eq .Lcheck_sp_read
+.Lread_sys_ready:
+	mrs x0, tpidrro_el0
+	tbnz x0, #SH_IC_VALID, .Lleave_0
+	tbz x0, #SH_MRS_VALID, .Lleave_0
+	tbnz x0, #SH_CNT_VALID, .Lmrs_poll
+.Lmrs_check:
+	tbnz x0, #(SH_DAIF_BITS - 1), .Lleave_0
+.Lmrs_count:
+	add x0, x0, #(1 << SH_OP_SHIFT)
+	msr tpidrro_el0, x0
+	mrs x0, esr_el1
+	tbnz w0, #7, .Lmrs_upper
+.macro read_literals a, b, c, d
+	tbnz w0, #6, 2f
+	tbnz w0, #5, 1f
+	ldr x0, .Lgate + \a
+	b .Lread_value
+1:
+	ldr x0, .Lgate + \b
+	b .Lread_value
+2:
+	tbnz w0, #5, 3f
+	ldr x0, .Lgate + \c
+	b .Lread_value
+3:
+	ldr x0, .Lgate + \d
+	b .Lread_value
+.endm
+	read_literals SH_LITERAL_TLS, SH_LITERAL_SP, SH_LITERAL_SCTLR, SH_LITERAL_CPACR
+	vector SH_VECTOR_OTHER
+.Lmrs_upper:
+	read_literals SH_LITERAL_MPIDR, SH_LITERAL_USER_TLS, SH_LITERAL_RO_TLS, SH_LITERAL_CONTEXT
+.Lcheck_sp_read:
+	ldr x0, .Lgate + SH_LITERAL_RULES
+	tbz x0, #SH_RULE_SP_READ, .Lleave_0
+	b .Lread_sys_ready
+	vector SH_VECTOR_OTHER
+.Limm:
+	ldr x0, .Lgate + SH_LITERAL_RULES
+	tbz x0, #SH_RULE_DAIF_WRITE, .Lleave_0
+	mrs x0, tpidrro_el0
+	tbnz x0, #SH_PENDING, .Lleave_0
+	msr tpidrro_el0, x1
+	mrs x1, esr_el1
+	tst x1, #16
+	and x1, x1, #15
+	b.ne 1f
+	orr x0, x0, x1, lsl #SH_DAIF_BITS
+	b .Lrestore_x1
+1:
+	bic x0, x0, x1, lsl #SH_DAIF_BITS
+	b .Lrestore_x1
+	vector SH_VECTOR_OTHER
 .org sh_el1_gate + SH_GATE_ENTER
 	mov x1, x0
 	bic x0, x0, #0x1000
@@ -506,6 +575,9 @@ sh_el1_gate:
 	bic x0, x0, #(1 << 16)
 	bic x0, x0, #(8 << 16)
 	bic x0, x0, #(1 << 38)
+	/* E0PD1 protects the host root, not the private guest root.
+	 * Change it only after host TTBR1 is detached and flushed. */
+	bic x0, x0, #(1 << 56)
 	msr tcr_el1, x0
 	isb
 	msr ttbr1_el1, x1
@@ -597,45 +669,41 @@ sh_el1_gate:
  * selects Rt. Never copy the packed counts or mask to actual DAIF. */
 .Ldaif:
 	cmp x0, #(SH_DAIF_IMM + 31)
-	b.hi .Lread_sys
+	b.hi .Ltlbi
 	cmp x0, #SH_DAIF_IMM
 	b.hs .Limm
 	cmp x0, #SH_DAIF_WRITE
-	b.hs .Lwrite_select
+	b.hs .Lmaint_select
+	ldr x0, .Lgate + SH_LITERAL_RULES
+	tbz x0, #SH_RULE_DAIF, .Lleave_0
 	mrs x0, tpidrro_el0
 	ubfx x0, x0, #SH_DAIF_BITS, #4
 	lsl x0, x0, #6
 .Lread_value:
 	msr far_el1, x0
 	mrs x0, esr_el1
-	and x0, x0, #31
-	cbnz x0, .Lread_select
-	mrs x0, far_el1
-	msr tpidr_el0, x0
-	b .Lread_done
+	tst w0, #0x180           /* neither bit set only for DAIF reads */
+	b .Lread_select
 
-/* IC and by-VA TLBI share a register selector but have disjoint hints.
- * The marker carries only Rt. No guest address is dereferenced here. */
+/* The checked BRK interval above BR/BLR ends at SH_LAST_MARKER.
+ * Bit 8 means a literal read. IC, TLBI and DAIF writes share the
+ * same GPR selector. No guest address is dereferenced here. */
 .Lother_marker:
-	cmp w0, #(SH_CNTVCT_READ + 31)
+	cmp w0, #SH_LAST_MARKER
 	b.hi .Lleave_0
+	tbnz w0, #8, .Lread_sys
 	cmp x0, #(SH_IC_BASE + 31)
 	b.hi .Ldaif
 .Lmaint_select:
-	and x0, x0, #31
-	cbz x0, .Lmaint_zero
-.irp n, 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30
-	cmp x0, #\n
-	b.ne 1f
-	mov x0, x\n
-	b .Lmaint_check
-1:
-.endr
-	mov x0, xzr
+	/* The low five bits hold Rt for all three families. select_gpr
+	 * consumes the bit 0 flags, recovering guest X0 from TPIDR_EL0. */
+	tst w0, #1
+	select_gpr .Lmaint_check
 .Lmaint_check:
 	msr far_el1, x1
 	mrs x1, esr_el1
-	tbnz x1, #8, .Ltlbi_check
+	tbz x1, #6, .Lwrite_done
+	tbnz x1, #7, .Ltlbi_check
 	mrs x1, tpidrro_el0
 	tbz x1, #SH_IC_VALID, .Lmaint_miss
 	eor x0, x0, x1, lsr #(SH_IC_VALID + 1 - 12)
@@ -689,33 +757,6 @@ sh_el1_gate:
 	mrs x0, tpidr_el0
 	eret
 
-/* The gate only loads fixed offsets in a private EL1 read-only,
- * non-executable page containing guest values. No guest address, GPR or
- * immediate can select any other memory. Leave writes to the C path. */
-.Lread_sys:
-	cmp x0, #(SH_SCTLR_READ + 31)
-	b.hi .Ltlbi
-	mrs x0, tpidrro_el0
-	tbnz x0, #SH_IC_VALID, .Lleave_0
-	tbz x0, #SH_MRS_VALID, .Lleave_0
-	tbnz x0, #SH_CNT_VALID, .Lmrs_poll
-.Lmrs_check:
-	tbnz x0, #(SH_DAIF_BITS - 1), .Lleave_0
-.Lmrs_count:
-	add x0, x0, #(1 << SH_OP_SHIFT)
-	msr tpidrro_el0, x0
-	mrs x0, esr_el1
-	tbnz x0, #8, 2f
-	tbnz x0, #5, 1f
-	ldr x0, .Lgate + SH_LITERAL_TLS
-	b .Lread_value
-1:
-	ldr x0, .Lgate + SH_LITERAL_SP
-	b .Lread_value
-2:
-	ldr x0, .Lgate + SH_LITERAL_SCTLR
-	b .Lread_value
-
 /* CNTVCT_EL0 only. This entry is calibrated for a 19.2 MHz hardware
  * counter and a 24 MHz guest. Convert the bounded delta by 5/4. */
 .Lcounter:
@@ -737,6 +778,12 @@ sh_el1_gate:
 	cmp x0, x1
 	b.lo .Lmaint_miss
 	b .Lcounter_delta
+
+/* Keep the extended context restore out of the 128-byte vector slots. */
+	leave SH_VECTOR_SYNC
+	leave SH_VECTOR_IRQ
+	leave SH_VECTOR_OTHER
+	leave SH_VECTOR_FULL
 
 .org sh_el1_gate + 4096
 .global sh_el1_gate_end

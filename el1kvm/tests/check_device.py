@@ -160,6 +160,13 @@ def run_device(work, qemu, files, size, index, timeout, cpu, build_id, linux, pm
                                     " vda:", "VFS:", "Run /sbin/", "Sparse-Henge", "reboot:")):
                     print(line, flush=True)
         read = verify_boot(q, "el1", uart, size, elapsed, linux=linux)
+        vm, = q.command('query-stats', target='vm', providers=[{'provider': 'kvm'}])
+        gpt = {s['name']: s['value'] for s in vm['stats'] if s['name'].startswith('el1_gpt_')}
+        if gpt:
+            print('VM guest tables', gpt, flush=True)
+            require(not gpt['el1_gpt_mismatch'], 'guest leaf mismatch during EFI boot')
+            if 'el1_gpt_tables' in gpt:
+                require(gpt['el1_gpt_tables'] and gpt['el1_gpt_published'], 'no guest tables observed')
         if busybox or b"Sparse-Henge BusyBox start" in uart:
             steps = (b"Sparse-Henge exec and ext2 read OK", b"Sparse-Henge BusyBox start",
                      b"Sparse-Henge BusyBox shell, pipe and tmpfs OK", b"Sparse-Henge Linux EFI boot OK")
@@ -217,8 +224,8 @@ def run_direct(work, cpu, entry):
     return result.stdout
 
 
-def branches(work, build_id, cpu):
-    output = run_direct(work, cpu, "branch_benchmark")
+def benchmark(work, build_id, cpu, overhead):
+    output = run_direct(work, cpu, "overhead_benchmark" if overhead else "branch_benchmark")
     require(module_id(None) == build_id, "module changed during benchmark")
     samples = {}
     for line in output.splitlines():
@@ -227,13 +234,17 @@ def branches(work, build_id, cpu):
             row = samples.setdefault(name, {})
             require(index not in row and int(ns) > 0, f"invalid sample {line}")
             row[index] = int(ns) / int(loops), int(cycles) / int(loops)
-    require(set(samples) == {"direct", "ret", "br3", "br29", "blr3", "blr29"}, "missing case")
+    expected = {"ic0", "ic1", "ic18", "ic30", "tlbi0", "tlbi1", "tlbi18", "tlbi30",
+                "fp-off", "fp-on", "mpidr", "user-tls", "ro-tls", "context",
+                "tls1", "tls30", "daif1", "daif30", "scan"} if overhead else {"direct", "ret", "br3", "br29", "blr3", "blr29"}
+    require(set(samples) == expected, "missing case")
     for name, row in samples.items():
         require(len(row) == 6, f"incomplete results for {name}")
         ns, cycles = zip(*row.values())
         pmu = f"{statistics.median(cycles):8.3f}" if all(cycles) else "     n/a"
         print(f"{name:8s} median {statistics.median(ns):8.3f} thread ns/iteration {pmu} cycles/iteration")
-    print("PASS fixed branch counts and guest results on the phone /dev/kvm")
+    print("PASS fixed", "maintenance, register and page" if overhead else "branch",
+          "counts and guest results on the phone /dev/kvm")
 
 
 def functional(work, qemu, build_id, cpu):
@@ -277,6 +288,7 @@ def main():
     parser.add_argument("--module", type=Path, help="match the loaded build ID to this .ko")
     parser.add_argument("--baseline", type=Path, help="compare medians with a completed device log")
     image = parser.add_mutually_exclusive_group()
+    image.add_argument("--overhead", action="store_true", help="benchmark IC, TLBI, CPACR and fresh code pages")
     image.add_argument("--branches", action="store_true", help="time fixed branch loops via KVM_RUN")
     image.add_argument("--functional", action="store_true", help="run ioctl and QEMU regression cases")
     image.add_argument("--linux-out", type=Path, help="build Linux in a dedicated guest build directory")
@@ -294,11 +306,11 @@ def main():
     print(f"Live el1kvm build ID {build_id}", flush=True)
     with tempfile.TemporaryDirectory(prefix="el1kvm-native-") as tmp:
         work = Path(tmp).resolve()
-        if args.functional or args.branches:
+        if args.functional or args.branches or args.overhead:
             require(not (args.baseline or args.save_disk or args.save_uart or args.pmu) and args.runs == 1,
-                    "--functional and --branches do not use boot options")
-        if args.branches:
-            branches(work, build_id, args.cpu)
+                    "direct tests do not use boot options")
+        if args.branches or args.overhead:
+            benchmark(work, build_id, args.cpu, args.overhead)
             return
         qemu = shutil.which("qemu-system-aarch64")
         require(qemu, "missing qemu-system-aarch64")

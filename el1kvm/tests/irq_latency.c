@@ -238,6 +238,105 @@ static void measure_timer(int cpu, struct kvm_run *run, struct kvm_vcpu_init *in
 		report(physical ? "PTIMER lateness" : "VTIMER lateness", delays);
 }
 
+/* Exercise host revocation independently of guest interrupt delivery. The
+ * only instruction after the handshake is a direct branch to itself. */
+static void *remove_slot(void *arg)
+{
+	struct sender *s = arg;
+	struct kvm_userspace_memory_region empty = { .slot = 0 };
+
+	pin(s->host);
+	while (!atomic_load_explicit(s->ready, memory_order_acquire))
+		sched_yield();
+	usleep(100);
+	s->start = now();
+	assert(!ioctl(s->vm, KVM_SET_USER_MEMORY_REGION, &empty));
+	s->finish = now();
+	return NULL;
+}
+
+static void masked_revoke(int vm, int cpu, struct kvm_run *run, struct kvm_vcpu_init *init,
+			  uint32_t *code, int sender, struct kvm_userspace_memory_region *slot, int parallel)
+{
+	struct sender s = { .vm = vm, .host = sender, .ready = (void *)(code + PAGE / 4) };
+	uint32_t *next = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+	struct kvm_userspace_memory_region replacement = {
+		.guest_phys_addr = RAM, .userspace_addr = (uintptr_t)next, .memory_size = PAGE,
+	};
+	struct kvm_userspace_memory_region empty = { .slot = 0 };
+	struct kvm_irq_level line = { .irq = 0 };
+	struct native_stats stats;
+	uint64_t delays[SAMPLES];
+	int drains, inject, sys;
+	unsigned int kicked = 0;
+
+	assert(next != MAP_FAILED);
+	code[0] = 0xc89ffc03; /* STLR X3,[X0] */
+	code[1] = 0x14000000; /* B . */
+	next[1] = 0xf9000023; /* same PC, new backing: STR X3,[X1] */
+	stats_open(&stats, cpu);
+	drains = stats_index(&stats, "el1_drain_kicks");
+	inject = stats_index(&stats, "irq_injections");
+	sys = stats_index(&stats, "el1_sys_traps");
+	assert(drains >= 0 && inject >= 0 && sys >= 0);
+	for (unsigned int n = 1; n <= SAMPLES; n++) {
+		pthread_t thread;
+		uint64_t before, value;
+		int ret;
+
+		assert(!ioctl(cpu, KVM_ARM_VCPU_INIT, init));
+		set_reg(cpu, CORE(regs.pc), RAM);
+		set_reg(cpu, CORE(regs.pstate), 0x3c5); /* EL1h, DAIF masked */
+		set_reg(cpu, CORE(regs.regs[0]), RAM + PAGE);
+		set_reg(cpu, CORE(regs.regs[1]), DEVICE);
+		set_reg(cpu, CORE(regs.regs[3]), n);
+		line.level = 1;
+		assert(!ioctl(vm, KVM_IRQ_LINE, &line));
+		atomic_store(s.ready, 0);
+		stats_snapshot(&stats);
+		before = stats.data[drains];
+		assert(!pthread_create(&thread, NULL, remove_slot, &s));
+		do {
+			ret = ioctl(cpu, KVM_RUN, 0);
+		} while (ret == -1 && (errno == EAGAIN || errno == EINTR));
+		/* Missing fetch with MMU off: module-specific, not a KVM ABI. */
+		assert(ret == -1 && errno == ENOEXEC);
+		assert(!pthread_join(thread, NULL) && atomic_load(s.ready) == n);
+		delays[n - 1] = s.finish - s.start;
+		assert(get_reg(cpu, CORE(regs.pc)) == RAM + 4);
+		assert(get_reg(cpu, CORE(regs.pstate)) == 0x3c5);
+		stats_snapshot(&stats);
+		kicked += stats.data[drains] > before;
+		assert(!stats.data[inject] && !stats.data[sys]);
+		assert(!ioctl(vm, KVM_SET_USER_MEMORY_REGION, &replacement));
+		do {
+			ret = ioctl(cpu, KVM_RUN, 0);
+		} while (ret == -1 && (errno == EAGAIN || errno == EINTR));
+		assert(!ret && run->exit_reason == KVM_EXIT_MMIO && run->mmio.is_write &&
+		       run->mmio.phys_addr == DEVICE && run->mmio.len == 8);
+		memcpy(&value, run->mmio.data, sizeof(value));
+		assert(value == n);
+		run->immediate_exit = 1;
+		assert(ioctl(cpu, KVM_RUN, 0) == -1 && errno == EINTR);
+		run->immediate_exit = 0;
+		assert(get_reg(cpu, CORE(regs.pc)) == RAM + 8);
+		line.level = 0;
+		assert(!ioctl(vm, KVM_IRQ_LINE, &line));
+		assert(!ioctl(vm, KVM_SET_USER_MEMORY_REGION, &empty));
+		assert(!ioctl(vm, KVM_SET_USER_MEMORY_REGION, slot));
+	}
+	stats_snapshot(&stats);
+	assert(!stats.data[inject] && !stats.data[sys]);
+	/* One vCPU holds the VM mutex across the slice. Only a multi-vCPU
+	 * VM can accept a drain request while the native window is active. */
+	assert(parallel ? kicked > 0 : kicked == 0);
+	printf("PASS masked B . vCPUs=%d revoke/rebind=%d rounds_with_drain_kick=%u IRQ injections=0 sys_traps=0\n",
+	       1 + parallel, SAMPLES, kicked);
+	report("slot removal ioctl", delays);
+	close(stats.fd);
+	assert(!munmap(next, PAGE));
+}
+
 int main(int argc, char **argv)
 {
 	struct kvm_vcpu_init init;
@@ -250,7 +349,8 @@ int main(int argc, char **argv)
 
 	setbuf(stdout, NULL);
 	alarm(20);
-	assert((argc == 3 || (argc == 4 && !strcmp(argv[3], "--profile"))) &&
+	int revoke = argc == 4 && !strcmp(argv[3], "--revoke");
+	assert((argc == 3 || revoke || (argc == 4 && !strcmp(argv[3], "--profile"))) &&
 	       sysconf(_SC_PAGESIZE) == PAGE && dev >= 0 && vm >= 0 && code != MAP_FAILED);
 	target = atoi(argv[1]);
 	sender = atoi(argv[2]);
@@ -264,6 +364,18 @@ int main(int argc, char **argv)
 
 		assert(fd >= 0 && run != MAP_FAILED);
 		printf("vCPUs=%d target=%d host=%d sender=%d\n", id + 1, id, target, sender);
+		if (revoke) {
+			int peer;
+
+			masked_revoke(vm, fd, run, &init, code, sender, &slot, 0);
+			peer = ioctl(vm, KVM_CREATE_VCPU, 1);
+			assert(peer >= 0 && !ioctl(peer, KVM_ARM_VCPU_INIT, &init));
+			masked_revoke(vm, fd, run, &init, code, sender, &slot, 1);
+			close(peer);
+			assert(!munmap(run, PAGE));
+			close(fd);
+			break;
+		}
 		measure_irq(vm, fd, run, &init, code, sender, id, 0, 0);
 		measure_irq(vm, fd, run, &init, code, sender, id, 1, argc == 4);
 		if (id) {

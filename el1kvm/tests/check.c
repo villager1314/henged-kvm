@@ -5,6 +5,7 @@
 #include <sys/eventfd.h>
 #include <sys/auxv.h>
 #include "../main.c"
+#include "../execute.h"
 
 #ifdef NDEBUG
 #error These checks require assertions
@@ -22,7 +23,7 @@
 static const void *fault;
 static size_t last_copy;
 static struct kvm_vcpu_init preferred;
-static __u64 test_ns;
+static __u64 test_ns, time_reads;
 static unsigned int wait_ns;
 static void (*wait_hook)(void);
 
@@ -38,6 +39,7 @@ static void test_wait(unsigned int ns)
 
 __u64 sh_test_time_ns(void)
 {
+	time_reads++;
 	return test_ns;
 }
 extern const __u32 sh_program_a[8], sh_program_b[8], sh_widths[10], sh_math[9];
@@ -321,7 +323,7 @@ static void test_registers(void)
 	__u64 initial[192][2], written[192][2];
 	struct sh_cpu *cpu = ((struct sh_vcpu_file *)fds[fd]->private_data)->cpu;
 
-	assert(IO(fd, KVM_GET_REG_LIST, &probe) == -E2BIG && probe.n == 165);
+	assert(IO(fd, KVM_GET_REG_LIST, &probe) == -E2BIG && probe.n == 174);
 	assert(probe.n <= ARRAY_SIZE(initial));
 	list = calloc(1, sizeof(*list) + (probe.n + 1) * sizeof(*list->reg));
 	assert(list);
@@ -351,6 +353,8 @@ static void test_registers(void)
 			core++;
 			vectors += size == 16;
 			words += size == 4;
+		} else if ((id & KVM_REG_ARM_COPROC_MASK) == KVM_REG_ARM_DEMUX) {
+			assert(id == SH_CCSIDR_ID && size == 4);
 		} else {
 			assert(((id & KVM_REG_ARM_COPROC_MASK) == KVM_REG_ARM64_SYSREG ||
 				id == KVM_REG_ARM_PSCI_VERSION) && size == 8);
@@ -373,18 +377,22 @@ static void test_registers(void)
 		 */
 		if (id == KVM_REG_ARM_TIMER_CTL || id == KVM_REG_ARM_PTIMER_CTL)
 			written[i][0] = id == KVM_REG_ARM_TIMER_CTL ? 1 : 2;
+		if (sh_debug_control(id))
+			written[i][0] = (__u32)written[i][0] & ~1U;
 		ret = one(fd, KVM_SET_ONE_REG, id, written[i]);
-		if (id >= ARM64_SYS_REG(3, 0, 0, 1, 0) && id <= ARM64_SYS_REG(3, 0, 0, 3, 7)) {
-			assert(!ret && !initial[i][0]);
+		if (id == ARM64_SYS_REG(3, 0, 14, 1, 0))
+			written[i][0] &= 0x3ff; /* Base CNTKCTL, without ECV or NV. */
+		if (!ret && id >= ARM64_SYS_REG(3, 0, 0, 1, 0) && id <= ARM64_SYS_REG(3, 0, 0, 3, 7)) {
+			assert(!initial[i][0]);
 			written[i][0] = 0;
 			fixed++;
 		} else if (ret) {
-			assert(ret == -EINVAL && size == 8);
+			assert(ret == -EINVAL && (size == 8 || id == SH_CCSIDR_ID));
 			memcpy(written[i], initial[i], size);
 			fixed++;
 		}
 	}
-	assert(core == 75 && vectors == 32 && words == 2 && fixed == 62);
+	assert(core == 75 && vectors == 32 && words == 2 && fixed == 67);
 	/* A second pass catches aliases between different registers or VMs. */
 	for (unsigned int i = 0; i < list->n; i++) {
 		__u64 id = list->reg[i], data[2];
@@ -397,7 +405,7 @@ static void test_registers(void)
 	for (unsigned int i = 0; i < ARRAY_SIZE(sys_ids); i++)
 		set64(fd, sys_ids[i], 101 + i);
 	assert(cpu->sys.csselr == 101 && cpu->sys.mdscr == 102);
-	assert(cpu->sys.oslar == 103 && cpu->sys.osdlr == 104);
+	assert(cpu->sys.oslsr == 10 && get64(fd, sys_ids[2]) == 1 && !get64(fd, sys_ids[3]));
 	assert(get64(fd, KVM_REG_ARM_TIMER_CTL) == 1 && get64(fd, KVM_REG_ARM_TIMER_CNT) == 106);
 	assert(get64(fd, KVM_REG_ARM_TIMER_CVAL) == 107);
 	assert(get64(fd, KVM_REG_ARM_PTIMER_CTL) == 0 && get64(fd, KVM_REG_ARM_PTIMER_CNT) == 109);
@@ -415,7 +423,7 @@ static void test_registers(void)
 		else
 			assert(!memcmp(data, initial[i], KVM_REG_SIZE(id)));
 	}
-	printf("PASS %llu distinct registers (%u core, %u invariant), widths, reset, isolation\n",
+	printf("PASS %llu distinct registers (%u core, %u fixed or constrained), widths, reset, isolation\n",
 	       (unsigned long long)list->n, core, fixed);
 	free(list);
 	drop(fd);
@@ -621,9 +629,33 @@ static void test_widths(void)
 	puts("PASS 1/2/4/8-byte MMIO, zero register, pending completion and reset");
 }
 
+/* Keep the trapped ELR for retry. Finish the vector's MMIO before
+ * restoring the interrupted context, as a VMM would on re-entry. */
+static void check_el0_fault(int fd, struct kvm_run *run, __u32 *code, __u64 pc, __u32 esr)
+{
+	__u64 state = get64(fd, PSTATE), scratch = get64(fd, X(28));
+
+	assert((state & PSR_MODE_MASK) == PSR_MODE_EL0t);
+	code[0x400 / 4] = 0xf900039f; /* STR XZR, [X28] */
+	set64(fd, X(28), MMIO);
+	set64(fd, ARM64_SYS_REG(3, 0, 12, 0, 0), CODE);
+	assert(!IO(fd, KVM_RUN, 0));
+	check_mmio(run, true, 8, MMIO, 0);
+	assert(get64(fd, PC) == CODE + 0x400 && get64(fd, CORE(elr_el1)) == pc);
+	assert(get64(fd, CORE(spsr[0])) == state && get64(fd, ARM64_SYS_REG(3, 0, 5, 2, 0)) == esr);
+	assert(get64(fd, ARM64_SYS_REG(3, 0, 12, 0, 0)) == CODE);
+	run->immediate_exit = 1;
+	assert(IO(fd, KVM_RUN, 0) == -EINTR);
+	run->immediate_exit = 0;
+	set64(fd, X(28), scratch);
+	set64(fd, PC, pc);
+	set64(fd, PSTATE, state);
+}
+
 static void test_virtual_id(void)
 {
 	const __u64 mmfr = ARM64_SYS_REG(3, 0, 0, 7, 0), vbar = ARM64_SYS_REG(3, 0, 12, 0, 0);
+	const __u64 aidr = ARM64_SYS_REG(3, 1, 0, 0, 7);
 	const __u32 unknown[] = { 0xd538ffe9, 0xd518ffe9 }; /* MRS/MSR S3_0_C15_C15_7 */
 	int vm = IO(0, KVM_CREATE_VM, 0), fd = init_cpu(vm);
 	__u32 *code = new_ram(1);
@@ -632,22 +664,39 @@ static void test_virtual_id(void)
 	assert(!region(vm, 0, CODE, code, PAGE_SIZE, 0));
 	assert(get64(fd, mmfr) == 0x0f000002);
 	assert(one(fd, KVM_SET_ONE_REG, mmfr, &old) == -EINVAL);
+	for (unsigned int crm = 1; crm <= 7; crm++) {
+		for (unsigned int op2 = 0; op2 < 8; op2++) {
+			__u64 id = ARM64_SYS_REG(3, 0, 0, crm, op2);
+			__u64 original = get64(fd, id), other = ~original;
+			bool wi = (crm == 1 && op2 != 3) || crm == 2 ||
+				  (crm == 3 && (op2 < 3 || op2 == 4 || op2 == 6));
+
+			assert(!one(fd, KVM_SET_ONE_REG, id, &original));
+			assert(one(fd, KVM_SET_ONE_REG, id, &other) == (wi ? 0 : -EINVAL));
+			assert(get64(fd, id) == original);
+		}
+	}
+	assert(get64(fd, aidr) == 0);
+	assert(one(fd, KVM_SET_ONE_REG, aidr, &old) == -EINVAL);
 	code[0] = 0xd5380709; /* MRS X9, ID_AA64MMFR0_EL1 */
+	code[1] = 0xd53900ea; /* MRS X10, AIDR_EL1 */
 	code[0x200 / 4] = 0xd503207f; /* WFI at the EL1h synchronous vector */
 	for (unsigned int i = 0; i < ARRAY_SIZE(unknown); i++) {
 		assert(!IO(fd, KVM_ARM_VCPU_INIT, &preferred));
-		code[1] = unknown[i];
+		code[2] = unknown[i];
+		set64(fd, X(10), ~0ULL); /* A skipped MRS must not look like a zero read. */
 		set64(fd, PC, CODE);
 		set64(fd, vbar, CODE);
 		assert(IO(fd, KVM_RUN, 0) == -EAGAIN && get64(fd, PC) == CODE + 0x204);
 		assert(get64(fd, X(9)) == 0x0f000002 && get64(fd, mmfr) == get64(fd, X(9)));
-		assert(get64(fd, CORE(elr_el1)) == CODE + 4);
+		assert(get64(fd, X(10)) == 0 && get64(fd, aidr) == get64(fd, X(10)));
+		assert(get64(fd, CORE(elr_el1)) == CODE + 8);
 		assert(get64(fd, ARM64_SYS_REG(3, 0, 5, 2, 0)) == 1U << 25);
 	}
 	drop(fd);
 	drop(vm);
 	assert(!munmap(code, PAGE_SIZE));
-	puts("PASS MMFR0 4 KiB only, MRS/ONE_REG and guest UNDEF for absent sysreg reads and writes");
+	puts("PASS MMFR0 4 KiB only, AIDR_EL1, MRS/ONE_REG and guest UNDEF for absent sysreg reads and writes");
 }
 
 static void test_ctr_access(void)
@@ -680,7 +729,7 @@ static void test_ctr_access(void)
 
 static void test_base_hints(void)
 {
-	static const unsigned int hints[] = { 8, 10, 12, 14, 24, 25, 26, 27, 28, 29, 30, 31, 40 };
+	static const unsigned int hints[] = { 8, 9, 10, 12, 14, 24, 25, 26, 27, 28, 29, 30, 31, 40, 127 };
 	int vm = IO(0, KVM_CREATE_VM, 0), fd = init_cpu(vm);
 	struct kvm_run *run = map_run(fd);
 	__u32 *code = new_ram(1);
@@ -689,7 +738,7 @@ static void test_base_hints(void)
 	assert(!get64(fd, ARM64_SYS_REG(3, 0, 0, 6, 2))); /* ISAR2 */
 	for (unsigned int i = 0; i < ARRAY_SIZE(hints); ++i)
 		code[i] = 0xd503201f | (hints[i] << 5);
-	code[ARRAY_SIZE(hints)] = 0xd503213f; /* HINT #9, outside these groups */
+	code[ARRAY_SIZE(hints)] = 0xd503213e; /* Rt != 31, outside the base HINT space */
 	assert(!region(vm, 0, CODE, code, PAGE_SIZE, 0));
 	for (unsigned int mode = 0; mode <= 5; mode += 5) {
 		__u64 sp = mode ? CORE(sp_el1) : CORE(regs.sp);
@@ -741,9 +790,8 @@ static void test_run_edges(void)
 	set64(fd, PC, CODE);
 	set64(fd, SCTLR, 1);
 	assert(IO(fd, KVM_RUN, 0) == -EOPNOTSUPP);
-	set64(fd, SCTLR, 1 << 25);
-	assert(IO(fd, KVM_RUN, 0) == -EOPNOTSUPP);
-	set64(fd, SCTLR, 0);
+	set64(fd, SCTLR, 3ULL << 24);
+	assert(!get64(fd, SCTLR));
 	for (unsigned int i = 0; i < ARRAY_SIZE(invalid); i++) {
 		ram[0] = invalid[i];
 		memset(&run->internal, 0xaa, sizeof(run->internal));
@@ -759,8 +807,15 @@ static void test_run_edges(void)
 		assert(get64(fd, PC) == CODE);
 	}
 	ram[0] = sh_widths[7];
+	ram[0x200 / 4] = 0xd503207f; /* WFI in the EL1h synchronous vector. */
+	set64(fd, ARM64_SYS_REG(3, 0, 12, 0, 0), CODE);
 	set64(fd, X(1), MMIO + 1);
-	assert(!IO(fd, KVM_RUN, 0) && run->exit_reason == KVM_EXIT_INTERNAL_ERROR);
+	assert(IO(fd, KVM_RUN, 0) == -EAGAIN && run->exit_reason == KVM_EXIT_UNKNOWN);
+	assert(get64(fd, PC) == CODE + 0x204 && get64(fd, CORE(elr_el1)) == CODE);
+	assert(get64(fd, ARM64_SYS_REG(3, 0, 5, 2, 0)) == 0x96000021);
+	assert(get64(fd, ARM64_SYS_REG(3, 0, 6, 0, 0)) == MMIO + 1);
+	assert(!IO(fd, KVM_ARM_VCPU_INIT, &preferred));
+	set64(fd, PC, CODE);
 	set64(fd, X(1), 1ULL << 40);
 	assert(IO(fd, KVM_RUN, 0) == -EFAULT);
 	set64(fd, X(1), CODE + PAGE_SIZE);
@@ -937,8 +992,8 @@ static void test_el1mmio(void)
 	set64(fd, PC, CODE + 4);
 	set64(fd, PSTATE, PSR_MODE_EL0t);
 	set64(fd, X(1), 0);
-	assert(!IO(fd, KVM_RUN, 0) && run->exit_reason == KVM_EXIT_INTERNAL_ERROR);
-	assert(get64(fd, vbar) == data[0]);
+	check_el0_fault(fd, run, ram, CODE + 4, 1U << 25);
+	assert(get64(fd, vbar) == CODE);
 	drop(fd);
 	drop(vm);
 	assert(!munmap(ram, 1 * PAGE_SIZE));
@@ -1070,6 +1125,84 @@ static void test_counter_limit(void)
 	puts("PASS counter window, separate offsets, nearest deadline, guard, masking and wrap");
 }
 
+static void test_tick_math(void)
+{
+	const __u64 bases[] = { 0, 999999875ULL, ~0ULL / 3 - 63, ~0ULL - 20000000, ~0ULL - 124 };
+	const unsigned int steps[] = { 1, 2, 3, 17, 47999, 48000, 239999, 240000, 240001 };
+	struct sh_clock clock = { 0 };
+	struct sh_cpu cpu = { .clock = &clock, .vtimer.ctl = 1 };
+	__u64 saved = test_ns;
+
+	for (size_t b = 0; b < ARRAY_SIZE(bases); ++b) {
+		for (unsigned int i = 0; i < 125; ++i) {
+			__u64 ns = bases[b] + i, value = 0;
+			__u64 ticks = (__uint128_t)ns * SH_CNTFRQ / 1000000000;
+
+			test_ns = ns;
+			assert(!sh_timer_reg(NULL, &cpu, KVM_REG_ARM_TIMER_CNT, false, &value, false));
+			assert(value == ticks);
+			if (ns > ~0ULL - 10000000)
+				continue;
+			for (size_t j = 0; j < ARRAY_SIZE(steps); ++j) {
+				__u64 end = ns + 10000000;
+				__uint128_t goal = (__uint128_t)(ticks + steps[j]) * 1000000000;
+				__u64 want = (goal + SH_CNTFRQ - 1) / SH_CNTFRQ;
+
+				cpu.vtimer.cval = ticks + steps[j];
+				assert(sh_timer_deadline_ns(&cpu, ns, end) == (want < end ? want : end));
+			}
+		}
+	}
+	test_ns = saved;
+	puts("PASS 24 MHz conversion and rounded deadlines vs 128-bit oracle, all phases and long uptimes");
+}
+
+#ifdef SH_TEST_LOCAL
+static void test_local_timer(void)
+{
+	struct sh_clock clock = { .virt = 5, .phys = 9 };
+	struct sh_cpu cpu = { .clock = &clock, .vtimer = { .cval = 18, .ctl = 1 },
+			      .ptimer = { .cval = 12, .ctl = 3 } };
+	const unsigned int modes[] = { PSR_MODE_EL0t, PSR_MODE_EL1t, PSR_MODE_EL1h };
+	__u64 saved = test_ns;
+
+	test_ns = 1000;
+	for (size_t m = 0; m < ARRAY_SIZE(modes); ++m) {
+		cpu.core.regs.pstate = modes[m];
+		for (unsigned int field = 0; field < 128; ++field) {
+			unsigned int crm = field >> 3, op2 = field & 7;
+			bool read = modes[m] == PSR_MODE_EL1h &&
+				((!crm && op2 < 2) || ((crm == 2 || crm == 3) && op2 <= 2));
+			__u32 mrs = 0xd53be004U | (field << 5);
+			__u64 value = 0, before = time_reads;
+
+			cpu.core.regs.regs[4] = ~0ULL;
+			assert(!sh_local_sysreg(&cpu, mrs ^ (1U << 21)));
+			assert(!cpu.timer_changed && cpu.core.regs.regs[4] == ~0ULL);
+			assert(sh_local_sysreg(&cpu, mrs) == read);
+			if (!read) {
+				assert(time_reads == before && cpu.core.regs.regs[4] == ~0ULL);
+				continue;
+			}
+			assert(time_reads - before == (crm ? op2 != 2 : op2 == 1));
+			assert(!sh_timer_reg(NULL, &cpu, ARM64_SYS_REG(3, 3, 14, crm, op2), false, &value, true));
+			assert(cpu.core.regs.regs[4] == value && !cpu.timer_changed);
+		}
+	}
+	for (unsigned int crm = 2; crm <= 3; ++crm) {
+		for (unsigned int op2 = 0; op2 < 3; ++op2) {
+			__u64 value = 1, before = time_reads;
+
+			cpu.timer_changed = false;
+			assert(!sh_timer_reg(NULL, &cpu, ARM64_SYS_REG(3, 3, 14, crm, op2), true, &value, true));
+			assert(cpu.timer_changed && time_reads - before == (op2 == 0));
+		}
+	}
+	test_ns = saved;
+	puts("PASS local timer read eligibility, EL0/EL1t/EL1h, clock samples and write fallback");
+}
+#endif
+
 static void test_deadlines(void)
 {
 	const __u64 start = 999999999, end = start + 2000000;
@@ -1096,6 +1229,58 @@ static void test_deadlines(void)
 	clock.virt = 24000003;
 	assert(sh_timer_deadline_ns(&cpu, 1000000000, end) == 1000000084);
 	puts("PASS absolute timer deadlines, masks, offset wrap, line changes and slice bound");
+}
+
+static void test_event_stream(void)
+{
+	struct sh_vm *vm = calloc(1, sizeof(*vm));
+	struct sh_cpu *a = calloc(1, sizeof(*a)), *b = calloc(1, sizeof(*b));
+	__u64 count;
+
+	assert(vm && a && b);
+	a->clock = b->clock = &vm->clock;
+	vm->cpus[0] = a;
+	vm->cpus[1] = b;
+	a->initialized = b->initialized = true;
+	/* 125 ns is exactly three ticks at 24 MHz. Bit 2 rises at tick 4
+	 * and falls at tick 8. Sampling at ticks 3, 6 and 9 separates them. */
+	test_ns = 0;
+	sh_timer_set_cntkctl(a, 0x24);
+	sh_timer_set_cntkctl(b, 0x2c);
+	for (unsigned int i = 1; i <= 3; i++) {
+		test_ns = i * 125;
+		sh_timer_event_poll(a);
+		sh_timer_event_poll(b);
+		assert(a->event_pending == (i == 2));
+		assert(b->event_pending == (i == 3));
+		a->event_pending = b->event_pending = false;
+	}
+	/* Rebase from tick 9 to phase 4 without synthesizing a rising edge.
+	 * The first sample exactly at the new phase cannot repeat that edge. */
+	count = 4;
+	assert(!sh_timer_reg(vm, a, KVM_REG_ARM_TIMER_CNT, true, &count, false));
+	sh_timer_event_poll(a);
+	assert(!a->event_pending);
+	test_ns += 250; /* new count 10: falling edge only */
+	sh_timer_event_poll(a);
+	sh_timer_event_poll(b);
+	assert(!a->event_pending && b->event_pending);
+	b->event_pending = false;
+	/* An edge before disabling is latched, including across count wrap. */
+	count = ~0ULL - 1;
+	assert(!sh_timer_reg(vm, b, KVM_REG_ARM_TIMER_CNT, true, &count, false));
+	test_ns += 125; /* count 1, falling edge at count 0 */
+	sh_timer_set_cntkctl(b, 0);
+	assert(b->event_pending && !a->event_pending);
+	b->event_pending = false;
+	test_ns += 100000;
+	sh_timer_event_poll(b);
+	assert(!b->event_pending);
+	free(a);
+	free(b);
+	free(vm);
+	test_ns = 0;
+	puts("PASS CNTVCT event-stream edge, direction, rebase, wrap and latched disable");
 }
 
 static void test_timers(void)
@@ -1226,8 +1411,9 @@ static void test_timer_insns(void)
 	for (unsigned int i = 0; i < 4; i++) {
 		const __u64 enables[] = { 2, 1, 256, 512 };
 
-		assert(!IO(fd, KVM_RUN, 0) && run->exit_reason == KVM_EXIT_INTERNAL_ERROR);
-		assert(get64(fd, PC) == CODE + 4 * i);
+		const __u32 syndromes[] = { 0x6234f861, 0x6232f881, 0x6232f8a7, 0x6232f8c5 };
+
+		check_el0_fault(fd, run, code, CODE + 4 * i, syndromes[i]);
 		set64(fd, cntkctl, enables[i]);
 	}
 	assert(!IO(fd, KVM_RUN, 0));
@@ -1310,10 +1496,7 @@ static void test_irq_lines(void)
 	assert(!irq_line(vm, fiq, 0));
 	assert(!IO(fd, KVM_RUN, 0) && get64(fd, PC) == CODE + 0xa88);
 	assert(!irq_line(vm, irq, 0));
-	set64(fd, spsr, PSR_MODE_EL2h);
-	assert(!IO(fd, KVM_RUN, 0) && run->exit_reason == KVM_EXIT_INTERNAL_ERROR);
-	assert(get64(fd, PC) == CODE + 0xa8c && get64(fd, PSTATE) == 0x3c5);
-	set64(fd, spsr, 0x305);
+	assert(get64(fd, spsr) == 0x305);
 	assert(!IO(fd, KVM_RUN, 0));
 	check_mmio(run, true, 8, MMIO, 0);
 	drop(fd);
@@ -1518,7 +1701,7 @@ static void test_psci(void)
 	set64(fd, PC, CODE);
 	set64(fd, X(0), PSCI_0_2_FN_SYSTEM_OFF);
 	set64(fd, PSTATE, PSR_MODE_EL0t);
-	assert(!IO(fd, KVM_RUN, 0) && run->exit_reason == KVM_EXIT_INTERNAL_ERROR);
+	check_el0_fault(fd, run, code, CODE, 1U << 25);
 	assert(get64(fd, PC) == CODE && mp_state(fd) == KVM_MP_STATE_RUNNABLE);
 	set64(fd, PSTATE, PSR_MODE_EL1h);
 	set64(fd, X(0), PSCI_0_2_FN_CPU_OFF);
@@ -1558,7 +1741,7 @@ static __u64 read_stat(int fd, const char *name, bool vcpu)
 
 	assert(f->ops->read(f, (char *)&header, sizeof(header), &pos) == sizeof(header));
 	assert(!header.flags && header.name_size && header.name_size <= sizeof(text));
-	assert(header.num_desc == (vcpu ? 13 : 3));
+	assert(header.num_desc == (vcpu ? 14 : 3));
 	assert(!((header.id_offset | header.desc_offset | header.data_offset) & 7));
 	assert(header.id_offset >= sizeof(header));
 	assert(header.desc_offset >= header.id_offset + header.name_size);
@@ -1869,6 +2052,37 @@ static void test_serror(void)
 	puts("PASS SError mask, non-cancellable event, unsupported ESR and alternate handler path 0x77");
 }
 
+static void test_non_temporal_pair(void)
+{
+	int vm = IO(0, KVM_CREATE_VM, 0), fd = init_cpu(vm);
+	struct kvm_run *run = map_run(fd);
+	__u32 *code = new_ram(1);
+	__u64 *data = new_ram(1);
+	const __u64 a = 0x123456789abcdef0ULL, b = 0xfedcba9876543210ULL;
+
+	code[0] = 0xa8300c02; /* STNP X2,X3,[X0,#-256] from Linux copy_page */
+	code[1] = 0xa8701c06; /* LDNP X6,X7,[X0,#-256] */
+	code[2] = 0x28020c02; /* STNP W2,W3,[X0,#16] */
+	code[3] = 0x28422408; /* LDNP W8,W9,[X0,#16] */
+	code[4] = sh_widths[4];
+	assert(!region(vm, 0, CODE, code, PAGE_SIZE, 0));
+	assert(!region(vm, 1, DATA, data, PAGE_SIZE, 0));
+	set64(fd, PC, CODE);
+	set64(fd, X(0), DATA + 256);
+	set64(fd, X(1), MMIO);
+	set64(fd, X(2), a);
+	set64(fd, X(3), b);
+	assert(!IO(fd, KVM_RUN, 0));
+	assert(run->exit_reason == KVM_EXIT_MMIO && get64(fd, X(0)) == DATA + 256);
+	assert(data[0] == a && data[1] == b && data[34] == ((__u32)a | (b << 32)));
+	assert(get64(fd, X(6)) == a && get64(fd, X(7)) == b);
+	assert(get64(fd, X(8)) == (__u32)a && get64(fd, X(9)) == (__u32)b);
+	drop(fd);
+	drop(vm);
+	assert(!munmap(code, PAGE_SIZE) && !munmap(data, PAGE_SIZE));
+	puts("PASS copy_page STNP/LDNP signed offsets, W/X widths and unchanged base");
+}
+
 static void test_nisv(void)
 {
 	extern const __u32 sh_proto[12];
@@ -1923,13 +2137,88 @@ static void test_nisv(void)
 	puts("PASS ARM_NISV opt-in, pair load/store, retry after slot repair and abort without writeback");
 }
 
+#include "../execute.h"
 #include "stage1.h"
 #include "dirty.h"
 #include "alu.h"
 #include "compiler.h"
+#include "kvm_a64.h"
+
+/* The offline mmap adapter borrows the vCPU's run page. */
+static void cut_unmap(struct kvm_run *run)
+{
+	(void)run;
+}
+#include "vhw_cut.h"
+
+static void test_tlbi_profile(void)
+{
+	static const struct { __u32 word, kind; } cases[] = {
+#include "tlbi_cases.inc"
+	};
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(cases); ++i) {
+		for (unsigned int rt = 0; rt < 32; ++rt) {
+			__u32 w = cases[i].word | rt;
+			unsigned int kind = sh_tlbi_va(w) | (sh_tlbi_asid(w) << 1) |
+					    (sh_tlbi_all(w) << 2);
+			/* VMALLE1{IS} has no operand. Only accept canonical Rt=31. */
+			assert(kind == (cases[i].kind == 4 && rt != 31 ? 0 : cases[i].kind));
+		}
+	}
+	printf("PASS %zu TLBI accessors x 32 Rt encodings, EL1 scope classification\n",
+	       ARRAY_SIZE(cases));
+}
+
+static void test_table_release(void)
+{
+	static const __u32 op[] = {0x089ffc00, 0x489ffc00, 0x889ffc00, 0xc89ffc00};
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(op); i++) {
+		unsigned int size = 1U << i;
+
+		for (unsigned int regs = 0; regs < 1024; regs++) {
+			for (unsigned int n = 1; n <= 8; n++) {
+				unsigned int want = (regs >> 5) != 31 && n % size == 0 ? size : 0;
+				assert(sh_table_release_size(op[i] | regs, PAGE_SIZE - n) == want);
+			}
+		}
+		for (unsigned int bit = 10; bit < 30; bit++)
+			assert(!sh_table_release_size(op[i] ^ (1U << bit), 0));
+	}
+	assert(!sh_table_release_size(0x99800800, 0)); /* writeback */
+	assert(!sh_table_release_size(0xd9800800, 0));
+}
+
+static void test_retry_span(void)
+{
+	static const __u32 store[] = {0xc80b7ce5, 0x880bfd05, 0x880d7e05};
+	static const __u32 branch[] = {0x35ffffcb, 0x35ffffab, 0x35ffff8d};
+	__u32 page[PAGE_SIZE / sizeof(__u32)] = {0};
+	unsigned int words = ARRAY_SIZE(page);
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(store); i++) {
+		for (unsigned int at = 0; at < words; at++) {
+			page[at] = store[i];
+			if (at + 1 < words)
+				page[at + 1] = branch[i];
+			assert(sh_retry_span(page, words, at, store[i]) ==
+			       (at > i && at + 1 < words ? i + 1 : 0));
+			assert(!sh_retry_span(page, words, at, store[i] ^ 1));
+			if (at + 1 < words) {
+				page[at + 1] ^= 1; /* wrong status register */
+				assert(!sh_retry_span(page, words, at, store[i]));
+			}
+		}
+		assert(!sh_retry_span(page, words, words, store[i]));
+	}
+}
 
 int main(void)
 {
+	test_tlbi_profile();
+	test_table_release();
+	test_retry_span();
 	test_files();
 	test_init();
 	test_registers();
@@ -1937,16 +2226,28 @@ int main(void)
 	test_programs();
 	test_widths();
 	test_base_hints();
+	test_crc32_profile();
+	test_hvc_smc();
+	test_indirect_pc_alignment();
+	test_eret_faults();
+	test_debug_sysreg_access();
+	test_guest_events();
 	test_virtual_id();
 	test_ctr_access();
 	test_run_edges();
+	test_vhw_cut(0);
 	test_join();
 	test_readonly();
 	test_proto();
 	test_el1mmio();
 	test_ioeventfd();
 	test_counter_limit();
+	test_tick_math();
+#ifdef SH_TEST_LOCAL
+	test_local_timer();
+#endif
 	test_deadlines();
+	test_event_stream();
 	test_timers();
 	test_timer_insns();
 	test_irq_lines();
@@ -1957,6 +2258,7 @@ int main(void)
 	test_stats();
 	test_abort();
 	test_serror();
+	test_non_temporal_pair();
 	test_nisv();
 	test_stage1();
 	test_dirty();

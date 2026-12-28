@@ -8,6 +8,7 @@
 #include "tests/uaccess.h"
 #endif
 #include "uapi.h"
+#include "a64_profile.h"
 
 static long sh_extension(unsigned long cap)
 {
@@ -233,6 +234,7 @@ void sh_reset_cpu(struct sh_cpu *cpu)
 	cpu->core.regs.pstate = PSR_MODE_EL1h | PSR_D_BIT | PSR_A_BIT |
 				PSR_I_BIT | PSR_F_BIT;
 	cpu->sys.sctlr = 0x00c50078;
+	cpu->sys.oslsr = SH_OSLSR_MODEL;
 }
 
 static int sh_cpu_init(struct sh_cpu *cpu, const struct kvm_vcpu_init *init)
@@ -306,14 +308,15 @@ static const struct sh_register sh_registers[] = {
 
 	/* Synthetic, invariant identification values, independent of host CPU. */
 	FIXED(ARM64_SYS_REG(3, 0, 0, 0, 0), 0x410fd083), /* MIDR_EL1 */
-	FIXED(SH_MPIDR, 0x80000000), /* Aff0 is the vCPU ID */
+	FIXED(SH_MPIDR, SH_MPIDR_BASE),
 	/* The full architected ID space, CRm=1..7, is explicitly bounded.
-	 * With AArch32 unavailable its ID words read zero and ignore writes.
+	 * With AArch32 unavailable its ID words read zero. Guest writes
+	 * are still undefined; VMM write-ignore applies only to AA32 IDs.
 	 */
 	ID_GROUP(1, 0), ID_GROUP(2, 0), ID_GROUP(3, 0),
 	ID_GROUP(4, 0x11), /* PFR0: AArch64 EL0/EL1, no EL2/EL3 */
 	ID_GROUP(5, 6),    /* DFR0: DebugVer 6, no PMUv3 */
-	ID_GROUP(6, 0),    /* ISAR */
+	ID_GROUP(6, SH_A64_ISAR0), /* Generated from the implemented decode profile. */
 	ID_GROUP(7, 0x0f000002), /* MMFR0: 40-bit PA, 4 KiB only (TGran64 = NI) */
 	FIXED(ARM64_SYS_REG(3, 3, 0, 0, 1), 0x84448004), /* CTR_EL0 */
 	FIXED(ARM64_SYS_REG(3, 3, 0, 0, 7), SH_DCZID),   /* DCZID_EL0 */
@@ -329,7 +332,14 @@ static const struct sh_register sh_registers[] = {
 	SYS(par, 3, 0, 7, 4, 0), SYS(afsr0, 3, 0, 5, 1, 0),
 	SYS(afsr1, 3, 0, 5, 1, 1), SYS(amair, 3, 0, 10, 3, 0),
 	SYS(cntkctl, 3, 0, 14, 1, 0), SYS(mdscr, 2, 0, 0, 2, 2),
-	SYS(oslar, 2, 0, 1, 0, 4), SYS(osdlr, 2, 0, 1, 3, 4),
+	SYS(oslsr, 2, 0, 1, 1, 4), SYS(mdccint, 2, 0, 0, 2, 0),
+	SYS(actlr, 3, 0, 1, 0, 1),
+	SYS(debug[0], 2, 0, 0, 0, 4), SYS(debug[1], 2, 0, 0, 0, 5),
+	SYS(debug[2], 2, 0, 0, 0, 6), SYS(debug[3], 2, 0, 0, 0, 7),
+	FIXED(ARM64_SYS_REG(3, 0, 0, 0, 6), 0), /* REVIDR_EL1 */
+	FIXED(ARM64_SYS_REG(3, 1, 0, 0, 7), 0), /* AIDR_EL1 */
+	FIXED(ARM64_SYS_REG(3, 1, 0, 0, 1), (1U << 27) | (1U << 24) | (1U << 21) | 4), /* CLIDR */
+	FIXED(SH_CCSIDR_ID, SH_CCSIDR_L1), /* one unified L1, selector 0 */
 };
 
 #undef ID_GROUP
@@ -378,7 +388,20 @@ static int sh_list_regs(struct kvm_reg_list __user *list)
 	return copy_to_user(list->reg, ids, sizeof(ids)) ? -EFAULT : 0;
 }
 
-static int sh_one_reg(struct sh_cpu *cpu, const struct kvm_one_reg *reg, bool write)
+/* Mirror the Android 6.1 KVM AA32_ID_SANITISED descriptors for an
+ * AArch64-only CPU. ID_HIDDEN and ID_UNALLOCATED read zero too, but
+ * lack REG_USER_WI and accept only their invariant value from the VMM. */
+static bool sh_aa32_id_user_wi(__u64 id)
+{
+	const __u64 first = ARM64_SYS_REG(3, 0, 0, 1, 0);
+	static const __u8 mask[] = { 0xf7, 0xff, 0x57 };
+	__u64 n = id - first;
+
+	return n < 8 * ARRAY_SIZE(mask) && (mask[n / 8] & (1U << (n % 8)));
+}
+
+static int sh_one_reg(const struct sh_vm *vm, struct sh_cpu *cpu,
+		      const struct kvm_one_reg *reg, bool write)
 {
 	void __user *addr = (void __user *)(unsigned long)reg->addr;
 	const struct sh_register *desc;
@@ -388,6 +411,22 @@ static int sh_one_reg(struct sh_cpu *cpu, const struct kvm_one_reg *reg, bool wr
 
 	if ((reg->id & ~(KVM_REG_SIZE_MASK | 0xffffffffULL)) != KVM_REG_ARM64)
 		return -EINVAL;
+	/* Older Sparse-Henge snapshots stored OSLAR and OSDLR separately.
+	 * Keep their exact 64-bit IDs importable. Only OSLSR is enumerated
+	 * now, so a new save cannot contain conflicting lock values. */
+	if (reg->id == ARM64_SYS_REG(2, 0, 1, 0, 4) || reg->id == ARM64_SYS_REG(2, 0, 1, 3, 4)) {
+		bool lock = reg->id == ARM64_SYS_REG(2, 0, 1, 0, 4);
+
+		if (!write) {
+			data[0] = lock && (cpu->sys.oslsr & SH_OSLSR_LOCK);
+			return copy_to_user(addr, data, sizeof(data[0])) ? -EFAULT : 0;
+		}
+		if (copy_from_user(data, addr, sizeof(data[0])))
+			return -EFAULT;
+		if (lock)
+			cpu->sys.oslsr = SH_OSLSR_MODEL | ((data[0] & 1) * SH_OSLSR_LOCK);
+		return 0;
+	}
 	for (i = 0; i < ARRAY_SIZE(sh_registers); i++)
 		if (sh_registers[i].id == reg->id)
 			break;
@@ -405,7 +444,7 @@ static int sh_one_reg(struct sh_cpu *cpu, const struct kvm_one_reg *reg, bool wr
 
 		if (write && copy_from_user(data, addr, size))
 			return -EFAULT;
-		ret = sh_timer_reg(cpu, reg->id, write, data, false);
+		ret = sh_timer_reg(vm, cpu, reg->id, write, data, false);
 		if (ret || write)
 			return ret;
 		return copy_to_user(addr, data, size) ? -EFAULT : 0;
@@ -427,13 +466,25 @@ static int sh_one_reg(struct sh_cpu *cpu, const struct kvm_one_reg *reg, bool wr
 	/* Never partially update a register on a failed user copy. */
 	if (copy_from_user(data, addr, size))
 		return -EFAULT;
-	if (!slot && desc->id >= ARM64_SYS_REG(3, 0, 0, 1, 0) &&
-	    desc->id <= ARM64_SYS_REG(3, 0, 0, 3, 7))
+	if (!slot && sh_aa32_id_user_wi(desc->id))
 		return 0;
 	if (!slot)
 		return data[0] == fixed ? 0 : -EINVAL;
+	if (slot == &cpu->sys.oslsr && (data[0] & ~(__u64)SH_OSLSR_LOCK) != SH_OSLSR_MODEL)
+		return -EINVAL;
 	if (slot == &cpu->core.regs.pstate && !sh_valid_pstate(data[0]))
 		return -EINVAL;
+	if (slot == &cpu->sys.sctlr)
+		data[0] = sh_sctlr_value(data[0]);
+	if (slot == &cpu->sys.cntkctl) {
+		sh_timer_set_cntkctl(cpu, data[0]);
+		return 0;
+	}
+	if (sh_debug_control(desc->id)) {
+		if (data[0] & 1)
+			return -EOPNOTSUPP;
+		data[0] = (__u32)data[0];
+	}
 	memcpy(slot, data, size);
 	return 0;
 }
@@ -491,7 +542,7 @@ long sh_vcpu_ioctl(const struct sh_vm *vm, struct sh_cpu *cpu,
 #ifdef SH_EL1
 			sh_el1_drain(vm->el1);
 #endif
-			ret = sh_one_reg(cpu, &reg, true);
+			ret = sh_one_reg(vm, cpu, &reg, true);
 			if (!ret)
 				for (i = 0; i < SH_MAX_VCPUS; i++)
 					if (vm->cpus[i] && i != cpu->id) {
@@ -500,7 +551,7 @@ long sh_vcpu_ioctl(const struct sh_vm *vm, struct sh_cpu *cpu,
 					}
 			return ret;
 		}
-		return sh_one_reg(cpu, &reg, cmd == KVM_SET_ONE_REG);
+		return sh_one_reg(vm, cpu, &reg, cmd == KVM_SET_ONE_REG);
 	case KVM_SET_DEVICE_ATTR:
 	case KVM_GET_DEVICE_ATTR:
 	case KVM_HAS_DEVICE_ATTR:

@@ -7,6 +7,11 @@ qemu=${QEMU:-qemu-system-aarch64}
 fw=${FIRMWARE_DIR:-${PREFIX:-/usr}/share/qemu}
 iso=${ISO:-ubuntu-26.04.1-desktop-arm64.iso}
 disk=${DISK:-disk.qcow2}
+ram=${RAM_GIB:-6}
+case "$ram" in
+    4|5|6) ;;
+    *) echo 'RAM_GIB must be 4, 5 or 6' >&2; exit 2 ;;
+esac
 if [ -s vm.pid ] && kill -0 "$(cat vm.pid)" 2>/dev/null; then
     echo 'VM already running in this directory' >&2
     exit 1
@@ -26,7 +31,7 @@ log="$(date +%Y%m%d-%H%M%S)"
 exec "$qemu" \
   -name Ubuntu-Desktop -no-user-config -nodefaults -daemonize -pidfile vm.pid \
   -machine virt,highmem=on,gic-version=2,acpi=off,virtio-mmio-transports=0 \
-  -accel kvm,kernel-irqchip=off -cpu host -smp 8,sockets=1,cores=8,threads=1 -m 6G \
+  -accel kvm,kernel-irqchip=off -cpu host -smp 8,sockets=1,cores=8,threads=1 -m "${ram}G" \
   -drive "if=pflash,unit=0,format=raw,readonly=on,file=$fw/edk2-aarch64-code.fd" \
   -drive if=pflash,unit=1,format=raw,file=vars.fd \
   -device virtio-scsi-pci,id=scsi0 \

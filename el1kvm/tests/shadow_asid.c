@@ -116,12 +116,13 @@ static void exercise(int dev, int a1, int as)
 	}
 	for (int i = 0; i < 2; ++i)
 		step(&c[i], 0, 11, 2, 2);
-	c[0].alias[0] = 0;
+	for (int i = 0; i < 2; ++i)
+		c[i].alias[0] = 0;
 	for (int i = 0; i < 2; ++i)
 		step(&c[i], 8, 22, 0, 0);
-	c[0].alias[0] = DATA(11);
 	for (int i = 0; i < 2; ++i) {
-		step(&c[i], 16, i ? 11 : 33, !i, !i);
+		c[i].alias[0] = DATA(11);
+		step(&c[i], 16, 33, 1, 1);
 		step(&c[i], 24, i, 0, 0);
 		c[i].alias[0] = 0;
 	}
@@ -142,7 +143,7 @@ static void exercise(int dev, int a1, int as)
 	}
 	close(vm);
 	assert(!munmap(ram, slot.memory_size));
-	printf("PASS TCR.A1=%d AS=%d, ASIDE1 local, ASIDE1IS remote, VMALLE1IS and LRU hot view\n", a1, as);
+	printf("PASS TCR.A1=%d AS=%d, ASIDE1 FB broadcast, ASIDE1IS, VMALLE1 FB broadcast and LRU hot view\n", a1, as);
 }
 
 int main(void)

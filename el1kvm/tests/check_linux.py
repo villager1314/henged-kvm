@@ -71,7 +71,7 @@ def linux_module(work, out, backend):
     for src in module_sources(backend):
         (module / src).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / src, module / src)
-    kbuild(work, out, f"M={module}", "EL1KVM_LEGACY=0", f"EL1KVM_BACKEND={backend}", "modules")
+    kbuild(work, out, f"M={module}", f"EL1KVM_BACKEND={backend}", "modules")
     ko = module / "el1kvm.ko"
     info = run(["llvm-readelf", "-p", ".modinfo", ko], capture=True)
     release = (out / "include/generated/utsrelease.h").read_text().split('"')[1]
@@ -88,7 +88,11 @@ def runtime(qemu, module):
                 "dir /lib 0755 0 0", "dir /system 0755 0 0", "dir /system/bin 0755 0 0",
                 "file /system/bin/linker64 /system/bin/linker64 0755 0 0",
                 f"file /qemu {qemu} 0755 0 0", f"file /el1kvm.ko {module} 0600 0 0"]
-    for line in run(["ldd", qemu], capture=True).splitlines():
+    # This test already requires Android's 64-bit linker. Ask it directly
+    # so ldd's shell wrapper cannot discard a Termux sysroot search path.
+    env = os.environ.copy()
+    env.pop("LD_PRELOAD", None)
+    for line in run(["/system/bin/linker64", "--list", qemu], env=env, capture=True).splitlines():
         name, sep, value = line.strip().partition("=> ")
         require(sep and value and "not found" not in value, f"unexpected ldd entry {line}")
         path = Path(value.split()[0])

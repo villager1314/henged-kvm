@@ -18,8 +18,12 @@
 
 static __u64 sh_ns_ticks(__u64 ns)
 {
-	/* Split before multiplying, including on hosts with long uptimes. */
-	return (ns / 1000000000) * SH_CNTFRQ + (ns % 1000000000) * SH_CNTFRQ / 1000000000;
+	unsigned int phase = ns % 125;
+
+	/* Exactly three ticks per 125 ns. The first two edges are at
+	 * ceil(125/3) and ceil(250/3); never multiply the full timestamp. */
+	_Static_assert(SH_CNTFRQ == 24000000U, "update counter conversion");
+	return ns / 125 * 3 + (phase >= 42) + (phase >= 84);
 }
 
 static __u64 sh_now_ns(void)
@@ -43,6 +47,42 @@ void sh_timer_init(struct sh_cpu *cpu)
 		cpu->clock->virt = sh_ticks();
 		cpu->clock->started = true;
 	}
+}
+
+#define SH_EVNTEN (1U << 2)
+#define SH_EVNTDIR (1U << 3)
+
+static void sh_event_at(struct sh_cpu *cpu, __u64 now)
+{
+	__u64 ctl = cpu->sys.cntkctl;
+
+	if (ctl & SH_EVNTEN) {
+		__u64 half = 1ULL << ((ctl >> 4) & 15);
+		__u64 period = 2 * half;
+		__u64 phase = ctl & SH_EVNTDIR ? 0 : half;
+		__u64 before = cpu->event_sample - cpu->clock->virt;
+		__u64 delta = (phase - before) & (period - 1);
+
+		/* The interval excludes the already observed sample. Multiple
+		 * qualified edges, including across wrap, coalesce in the latch. */
+		if (now - cpu->event_sample >= (delta ? delta : period))
+			cpu->event_pending = true;
+	}
+	cpu->event_sample = now;
+}
+
+void sh_timer_event_poll(struct sh_cpu *cpu)
+{
+	if (cpu->sys.cntkctl & SH_EVNTEN)
+		sh_event_at(cpu, sh_ticks());
+}
+
+void sh_timer_set_cntkctl(struct sh_cpu *cpu, __u64 value)
+{
+	value &= SH_CNTKCTL_MASK;
+	if ((value ^ cpu->sys.cntkctl) & 0xfc)
+		sh_event_at(cpu, sh_ticks());
+	cpu->sys.cntkctl = value;
 }
 
 static bool sh_output(const struct sh_timer *timer, __u64 count)
@@ -121,8 +161,10 @@ __u64 sh_timer_deadline_ns(const struct sh_cpu *cpu, __u64 ns, __u64 end)
 	tick = sh_next_delta(cpu, now);
 	if (tick > SH_CNTFRQ / 100) /* end is no more than 10 ms away */
 		return end;
-	tick += now % SH_CNTFRQ;
-	cutoff = ns - ns % 1000000000 + (tick * 1000000000 + SH_CNTFRQ - 1) / SH_CNTFRQ;
+	/* Round up within the 125 ns group containing the sample. Only
+	 * the bounded distance, not the absolute clock, is multiplied. */
+	tick += now % 3;
+	cutoff = ns - ns % 125 + (tick * 125 + 2) / 3;
 	return cutoff < end ? cutoff : end;
 }
 
@@ -143,7 +185,8 @@ __u64 sh_idle_deadline_ns(const struct sh_cpu *cpu, const struct kvm_run *run)
 /* The guest sees architectural encodings. ONE_REG uses the original KVM
  * encodings, where CNTVCT_EL0 and CNTV_CVAL_EL0 accidentally trade places.
  */
-int sh_timer_reg(struct sh_cpu *cpu, __u64 id, bool write, __u64 *value, bool guest)
+int sh_timer_reg(const struct sh_vm *vm, struct sh_cpu *cpu, __u64 id,
+		 bool write, __u64 *value, bool guest)
 {
 	struct sh_timer *timer;
 	__u64 ticks, count, *offset;
@@ -163,17 +206,19 @@ int sh_timer_reg(struct sh_cpu *cpu, __u64 id, bool write, __u64 *value, bool gu
 	if (!virt && !counter && id != SH_CNTFRQ_EL0 && id != KVM_REG_ARM_PTIMER_CTL &&
 	    id != KVM_REG_ARM_PTIMER_CVAL && id != SH_CNTP_TVAL)
 		return guest ? -ENOENT : -EOPNOTSUPP;
+	if (guest && write && (counter || id == SH_CNTFRQ_EL0))
+		return -ENOENT; /* no guest write descriptor, even with EL0 access */
 	if (guest && (cpu->core.regs.pstate & PSR_MODE_MASK) == PSR_MODE_EL0t) {
 		/* CNTKCTL_EL1 controls EL0 access to counters and timers separately. */
 		unsigned int mask = counter ? (virt ? 2 : 1) : (virt ? 1U << 8 : 1U << 9);
 
 		if (!(cpu->sys.cntkctl & (id == SH_CNTFRQ_EL0 ? 3 : mask)))
-			return -EOPNOTSUPP;
+			return -EACCES;
 	}
 	timer = virt ? &cpu->vtimer : &cpu->ptimer;
-	ticks = sh_ticks();
+	/* CVAL, CNTFRQ and CTL writes do not depend on the current count.
+	 * Keep each time-dependent operation on a single clock sample. */
 	offset = virt ? &cpu->clock->virt : &cpu->clock->phys;
-	count = ticks - *offset;
 	switch (id) {
 	case SH_CNTFRQ_EL0:
 		if (write)
@@ -182,19 +227,27 @@ int sh_timer_reg(struct sh_cpu *cpu, __u64 id, bool write, __u64 *value, bool gu
 		break;
 	case KVM_REG_ARM_TIMER_CNT:
 	case KVM_REG_ARM_PTIMER_CNT:
-		if (write && guest)
-			return -EOPNOTSUPP;
-		if (write)
+		ticks = sh_ticks();
+		if (write) {
+			/* A userspace offset change is not itself a stream edge.
+			 * Sample all vCPUs on the old VM-wide clock before rebasing. */
+			if (virt)
+				for (unsigned int i = 0; i < SH_MAX_VCPUS; i++)
+					if (vm->cpus[i] && vm->cpus[i]->initialized)
+						sh_event_at(vm->cpus[i], ticks);
 			*offset = ticks - *value;
-		else
-			*value = count;
+		} else {
+			*value = ticks - *offset;
+		}
 		break;
 	case KVM_REG_ARM_TIMER_CTL:
 	case KVM_REG_ARM_PTIMER_CTL:
 		if (write)
 			timer->ctl = *value & (SH_ENABLE | SH_IMASK);
-		else
+		else {
+			count = sh_ticks() - *offset;
 			*value = timer->ctl | (count >= timer->cval ? SH_ISTATUS : 0);
+		}
 		break;
 	case KVM_REG_ARM_TIMER_CVAL:
 	case KVM_REG_ARM_PTIMER_CVAL:
@@ -205,6 +258,7 @@ int sh_timer_reg(struct sh_cpu *cpu, __u64 id, bool write, __u64 *value, bool gu
 		break;
 	case SH_CNTV_TVAL:
 	case SH_CNTP_TVAL:
+		count = sh_ticks() - *offset;
 		if (write)
 			timer->cval = count + (__s32)*value;
 		else

@@ -1,0 +1,319 @@
+alias	encoding	operation	condition	preferred
+mov_z_z_	orr_z_zz_	mov_orr_z_zz	(FEAT_SVE || FEAT_SME)	(Zn == Zm)
+orn_z_zi_	orr_z_zi_	orn_orr_z_zi	(FEAT_SVE || FEAT_SME)	False
+eon_z_zi_	eor_z_zi_	eon_eor_z_zi	(FEAT_SVE || FEAT_SME)	False
+bic_z_zi_	and_z_zi_	bic_and_z_zi	(FEAT_SVE || FEAT_SME)	False
+mov_z_m_	dupm_z_i_	mov_dupm_z_i	(FEAT_SVE || FEAT_SME)	SVEMoveMaskPreferred(imm13)
+mov_z_o_i_	cpy_z_o_i_	mov_cpy_z_o_i	(FEAT_SVE || FEAT_SME)	True
+fmov_z_p_0_	cpy_z_p_i_	fmov_cpy_z_p_i	((FEAT_SVE || FEAT_SME) && ((imm8 == '00000000') && (sh == '0')))	False
+mov_z_p_i_	cpy_z_p_i_	mov_cpy_z_p_i	(FEAT_SVE || FEAT_SME)	True
+fmov_z_p_i_	fcpy_z_p_i_	fmov_fcpy_z_p_i	(FEAT_SVE || FEAT_SME)	True
+mov_z_v_	dup_z_zi_	mov_dup_z_zi	(FEAT_SVE || FEAT_SME)	(BitCount((imm2 :: tsz)) == 1)
+mov_z_zi_	dup_z_zi_	mov_dup_z_zi	(FEAT_SVE || FEAT_SME)	(BitCount((imm2 :: tsz)) > 1)
+mov_z_r_b_	dup_z_r_b_	mov_dup_z_r	(FEAT_SVE || FEAT_SME)	True
+mov_z_r_h_	dup_z_r_h_	mov_dup_z_r	(FEAT_SVE || FEAT_SME)	True
+mov_z_r_s_	dup_z_r_s_	mov_dup_z_r	(FEAT_SVE || FEAT_SME)	True
+mov_z_r_d_	dup_z_r_d_	mov_dup_z_r	(FEAT_SVE || FEAT_SME)	True
+mov_z_p_v_	cpy_z_p_v_	mov_cpy_z_p_v	(FEAT_SVE || FEAT_SME)	True
+mov_z_p_r_b_	cpy_z_p_r_b_	mov_cpy_z_p_r	(FEAT_SVE || FEAT_SME)	True
+mov_z_p_r_h_	cpy_z_p_r_h_	mov_cpy_z_p_r	(FEAT_SVE || FEAT_SME)	True
+mov_z_p_r_s_	cpy_z_p_r_s_	mov_cpy_z_p_r	(FEAT_SVE || FEAT_SME)	True
+mov_z_p_r_d_	cpy_z_p_r_d_	mov_cpy_z_p_r	(FEAT_SVE || FEAT_SME)	True
+mov_z_p_z_	sel_z_p_zz_	mov_sel_z_p_zz	(FEAT_SVE || FEAT_SME)	(Zd == Zm)
+cmpls_p_p_zz_	cmphs_p_p_zz_	cmpls_cmpeq_p_p_zz	(FEAT_SVE || FEAT_SME)	False
+cmple_p_p_zz_	cmpge_p_p_zz_	cmple_cmpeq_p_p_zz	(FEAT_SVE || FEAT_SME)	False
+cmplo_p_p_zz_	cmphi_p_p_zz_	cmplo_cmpeq_p_p_zz	(FEAT_SVE || FEAT_SME)	False
+cmplt_p_p_zz_	cmpgt_p_p_zz_	cmplt_cmpeq_p_p_zz	(FEAT_SVE || FEAT_SME)	False
+movz_p_p_p_	and_p_p_pp_z	mov_and_p_p_pp	(FEAT_SVE || FEAT_SME)	((S == '0') && (Pn == Pm))
+mov_p_p_	orr_p_p_pp_z	mov_orr_p_p_pp	(FEAT_SVE || FEAT_SME)	(((S == '0') && (Pn == Pm)) && (Pm == Pg))
+not_p_p_p_z	eor_p_p_pp_z	not_eor_p_p_pp	(FEAT_SVE || FEAT_SME)	(Pm == Pg)
+movm_p_p_p_	sel_p_p_pp_	mov_sel_p_p_pp	(FEAT_SVE || FEAT_SME)	(Pd == Pm)
+movzs_p_p_p_	ands_p_p_pp_z	movs_ands_p_p_pp	(FEAT_SVE || FEAT_SME)	((S == '1') && (Pn == Pm))
+movs_p_p_	orrs_p_p_pp_z	movs_orrs_p_p_pp	(FEAT_SVE || FEAT_SME)	(((S == '1') && (Pn == Pm)) && (Pm == Pg))
+nots_p_p_p_z	eors_p_p_pp_z	nots_eors_p_p_pp	(FEAT_SVE || FEAT_SME)	(Pm == Pg)
+fmov_z_0_	dup_z_i_	fmov_dup_z_i	((FEAT_SVE || FEAT_SME) && ((imm8 == '00000000') && (sh == '0')))	False
+mov_z_i_	dup_z_i_	mov_dup_z_i	(FEAT_SVE || FEAT_SME)	True
+fmov_z_i_	fdup_z_i_	fmov_fdup_z_i	(FEAT_SVE || FEAT_SME)	True
+fcmle_p_p_zz_	fcmge_p_p_zz_	fcmle_fcmeq_p_p_zz	(FEAT_SVE || FEAT_SME)	False
+facle_p_p_zz_	facge_p_p_zz_	facle_facge_p_p_zz	(FEAT_SVE || FEAT_SME)	False
+faclt_p_p_zz_	facgt_p_p_zz_	faclt_facge_p_p_zz	(FEAT_SVE || FEAT_SME)	False
+fcmlt_p_p_zz_	fcmgt_p_p_zz_	fcmlt_fcmeq_p_p_zz	(FEAT_SVE || FEAT_SME)	False
+mov_za_p_rz_b	mova_za_p_rz_b	mov_mova_za_p_rz	FEAT_SME	True
+mov_za_p_rz_h	mova_za_p_rz_h	mov_mova_za_p_rz	FEAT_SME	True
+mov_za_p_rz_w	mova_za_p_rz_w	mov_mova_za_p_rz	FEAT_SME	True
+mov_za_p_rz_d	mova_za_p_rz_d	mov_mova_za_p_rz	FEAT_SME	True
+mov_za_p_rz_q	mova_za_p_rz_q	mov_mova_za_p_rz	FEAT_SME	True
+mov_za2_z_b1	mova_za2_z_b1	mov_mova_za2_z	FEAT_SME2	True
+mov_za2_z_h1	mova_za2_z_h1	mov_mova_za2_z	FEAT_SME2	True
+mov_za2_z_w1	mova_za2_z_w1	mov_mova_za2_z	FEAT_SME2	True
+mov_za2_z_d1	mova_za2_z_d1	mov_mova_za2_z	FEAT_SME2	True
+mov_za4_z_b1	mova_za4_z_b1	mov_mova_za4_z	FEAT_SME2	True
+mov_za4_z_h1	mova_za4_z_h1	mov_mova_za4_z	FEAT_SME2	True
+mov_za4_z_w1	mova_za4_z_w1	mov_mova_za4_z	FEAT_SME2	True
+mov_za4_z_d1	mova_za4_z_d1	mov_mova_za4_z	FEAT_SME2	True
+mov_za_mz2_1	mova_za_mz2_1	mov_mova_za_mz2	FEAT_SME2	True
+mov_za_mz4_1	mova_za_mz4_1	mov_mova_za_mz4	FEAT_SME2	True
+mov_z_p_rza_b	mova_z_p_rza_b	mov_mova_z_p_rza	FEAT_SME	True
+mov_z_p_rza_h	mova_z_p_rza_h	mov_mova_z_p_rza	FEAT_SME	True
+mov_z_p_rza_w	mova_z_p_rza_w	mov_mova_z_p_rza	FEAT_SME	True
+mov_z_p_rza_d	mova_z_p_rza_d	mov_mova_z_p_rza	FEAT_SME	True
+mov_z_p_rza_q	mova_z_p_rza_q	mov_mova_z_p_rza	FEAT_SME	True
+mov_mz2_za_b1	mova_mz2_za_b1	mov_mova_mz2_za	FEAT_SME2	True
+mov_mz2_za_h1	mova_mz2_za_h1	mov_mova_mz2_za	FEAT_SME2	True
+mov_mz2_za_w1	mova_mz2_za_w1	mov_mova_mz2_za	FEAT_SME2	True
+mov_mz2_za_d1	mova_mz2_za_d1	mov_mova_mz2_za	FEAT_SME2	True
+mov_mz4_za_b1	mova_mz4_za_b1	mov_mova_mz4_za	FEAT_SME2	True
+mov_mz4_za_h1	mova_mz4_za_h1	mov_mova_mz4_za	FEAT_SME2	True
+mov_mz4_za_w1	mova_mz4_za_w1	mov_mova_mz4_za	FEAT_SME2	True
+mov_mz4_za_d1	mova_mz4_za_d1	mov_mova_mz4_za	FEAT_SME2	True
+mov_mz_za2_1	mova_mz_za2_1	mov_mova_mz_za2	FEAT_SME2	True
+mov_mz_za4_1	mova_mz_za4_1	mov_mova_mz_za4	FEAT_SME2	True
+ROR	EXTR_32_extract	ROR_EXTR	True	(Rn == Rm)
+ROR	EXTR_64_extract	ROR_EXTR	True	(Rn == Rm)
+MOV	ADD_32_addsub_imm	MOV_ADD_addsub_imm	((sh == '0') && (imm12 == '000000000000'))	((Rd == '11111') || (Rn == '11111'))
+CMN	ADDS_32S_addsub_imm	CMN_ADDS_addsub_imm	(Rd == '11111')	True
+CMP	SUBS_32S_addsub_imm	CMP_SUBS_addsub_imm	(Rd == '11111')	True
+MOV	ADD_64_addsub_imm	MOV_ADD_addsub_imm	((sh == '0') && (imm12 == '000000000000'))	((Rd == '11111') || (Rn == '11111'))
+CMN	ADDS_64S_addsub_imm	CMN_ADDS_addsub_imm	(Rd == '11111')	True
+CMP	SUBS_64S_addsub_imm	CMP_SUBS_addsub_imm	(Rd == '11111')	True
+MOV	ORR_32_log_imm	MOV_ORR_log_imm	(Rn == '11111')	!MoveWidePreferred(sf,N,imms,immr)
+TST	ANDS_32S_log_imm	TST_ANDS_log_imm	(Rd == '11111')	True
+MOV	ORR_64_log_imm	MOV_ORR_log_imm	(Rn == '11111')	!MoveWidePreferred(sf,N,imms,immr)
+TST	ANDS_64S_log_imm	TST_ANDS_log_imm	(Rd == '11111')	True
+MOV	MOVN_32_movewide	MOV_MOVN	True	(!(IsZero(imm16) && (hw != '00')) && !IsOnes(imm16))
+MOV	MOVZ_32_movewide	MOV_MOVZ	True	!(IsZero(imm16) && (hw != '00'))
+MOV	MOVN_64_movewide	MOV_MOVN	True	!(IsZero(imm16) && (hw != '00'))
+MOV	MOVZ_64_movewide	MOV_MOVZ	True	!(IsZero(imm16) && (hw != '00'))
+SBFIZ	SBFM_32M_bitfield	SBFIZ_SBFM	True	(UInt(imms) < UInt(immr))
+ASR	SBFM_32M_bitfield	ASR_SBFM	(imms == '011111')	True
+SBFX	SBFM_32M_bitfield	SBFX_SBFM	True	BFXPreferred(sf,opc[1],imms,immr)
+SXTH	SBFM_32M_bitfield	SXTH_SBFM	((immr == '000000') && (imms == '001111'))	True
+SXTB	SBFM_32M_bitfield	SXTB_SBFM	((immr == '000000') && (imms == '000111'))	True
+BFXIL	BFM_32M_bitfield	BFXIL_BFM	True	(UInt(imms) >= UInt(immr))
+BFI	BFM_32M_bitfield	BFI_BFM	(Rn != '11111')	(UInt(imms) < UInt(immr))
+BFC	BFM_32M_bitfield	BFC_BFM	(FEAT_ASMv8p2 && (Rn == '11111'))	(UInt(imms) < UInt(immr))
+UBFIZ	UBFM_32M_bitfield	UBFIZ_UBFM	True	(UInt(imms) < UInt(immr))
+UXTB	UBFM_32M_bitfield	UXTB_UBFM	((immr == '000000') && (imms == '000111'))	True
+UBFX	UBFM_32M_bitfield	UBFX_UBFM	True	BFXPreferred(sf,opc[1],imms,immr)
+UXTH	UBFM_32M_bitfield	UXTH_UBFM	((immr == '000000') && (imms == '001111'))	True
+LSR	UBFM_32M_bitfield	LSR_UBFM	(imms == '011111')	True
+LSL	UBFM_32M_bitfield	LSL_UBFM	(imms != '011111')	((UInt(imms) + 1) == UInt(immr))
+SBFIZ	SBFM_64M_bitfield	SBFIZ_SBFM	True	(UInt(imms) < UInt(immr))
+ASR	SBFM_64M_bitfield	ASR_SBFM	(imms == '111111')	True
+SXTW	SBFM_64M_bitfield	SXTW_SBFM	((immr == '000000') && (imms == '011111'))	True
+SBFX	SBFM_64M_bitfield	SBFX_SBFM	True	BFXPreferred(sf,opc[1],imms,immr)
+SXTH	SBFM_64M_bitfield	SXTH_SBFM	((immr == '000000') && (imms == '001111'))	True
+SXTB	SBFM_64M_bitfield	SXTB_SBFM	((immr == '000000') && (imms == '000111'))	True
+BFXIL	BFM_64M_bitfield	BFXIL_BFM	True	(UInt(imms) >= UInt(immr))
+BFI	BFM_64M_bitfield	BFI_BFM	(Rn != '11111')	(UInt(imms) < UInt(immr))
+BFC	BFM_64M_bitfield	BFC_BFM	(FEAT_ASMv8p2 && (Rn == '11111'))	(UInt(imms) < UInt(immr))
+UBFIZ	UBFM_64M_bitfield	UBFIZ_UBFM	True	(UInt(imms) < UInt(immr))
+UBFX	UBFM_64M_bitfield	UBFX_UBFM	True	BFXPreferred(sf,opc[1],imms,immr)
+LSR	UBFM_64M_bitfield	LSR_UBFM	(imms == '111111')	True
+LSL	UBFM_64M_bitfield	LSL_UBFM	(imms != '111111')	((UInt(imms) + 1) == UInt(immr))
+CBBLT	CBBGT_8_regs	CBBLT_regs	FEAT_CMPBR	False
+CBBLE	CBBGE_8_regs	CBBLE_regs	FEAT_CMPBR	False
+CBBLO	CBBHI_8_regs	CBBLO_regs	FEAT_CMPBR	False
+CBBLS	CBBHS_8_regs	CBBLS_regs	FEAT_CMPBR	False
+CBHLT	CBHGT_16_regs	CBHLT_regs	FEAT_CMPBR	False
+CBHLE	CBHGE_16_regs	CBHLE_regs	FEAT_CMPBR	False
+CBHLO	CBHHI_16_regs	CBHLO_regs	FEAT_CMPBR	False
+CBHLS	CBHHS_16_regs	CBHLS_regs	FEAT_CMPBR	False
+PSSBB	DSB_BO_barriers	PSSBB_DSB	(CRm == '0100')	True
+SSBB	DSB_BO_barriers	SSBB_DSB	(CRm == '0000')	True
+SMSTART	MSR_SI_pstate	SMSTART_MSR_imm	(!((op1 == '000') && (op2 IN {'00x','010'})) && (((FEAT_SME && (op1 == '011')) && (CRm IN {'0xx1'})) && (op2 == '011')))	True
+SMSTOP	MSR_SI_pstate	SMSTOP_MSR_imm	(!((op1 == '000') && (op2 IN {'00x','010'})) && (((FEAT_SME && (op1 == '011')) && (CRm IN {'0xx0'})) && (op2 == '011')))	True
+COSP	SYS_CR_systeminstrs	COSP_SYS	((((FEAT_SPECRES2 && (op1 == '011')) && (CRn == '0111')) && (CRm == '0011')) && (op2 == '110'))	True
+TRCIT	SYS_CR_systeminstrs	TRCIT_SYS	((((FEAT_ITE && (op1 == '011')) && (CRn == '0111')) && (CRm == '0010')) && (op2 == '111'))	True
+DC	SYS_CR_systeminstrs	DC_SYS	(CRn == '0111')	(SysOp(op1,'0111',CRm,op2) == Sys_DC)
+CFP	SYS_CR_systeminstrs	CFP_SYS	((((FEAT_SPECRES && (op1 == '011')) && (CRn == '0111')) && (CRm == '0011')) && (op2 == '100'))	True
+TLBI	SYS_CR_systeminstrs	TLBI_SYS	(CRn IN {'100x'})	(SysOp(op1,CRn,CRm,op2) == Sys_TLBI)
+IC	SYS_CR_systeminstrs	IC_SYS	(CRn == '0111')	(SysOp(op1,'0111',CRm,op2) == Sys_IC)
+GCSPUSHX	SYS_CR_systeminstrs	GCSPUSHX_SYS	((((FEAT_GCS && (op1 == '000')) && (CRn == '0111')) && (CRm == '0111')) && (op2 == '100'))	True
+GCSPUSHM	SYS_CR_systeminstrs	GCSPUSHM_SYS	((((FEAT_GCS && (op1 == '011')) && (CRn == '0111')) && (CRm == '0111')) && (op2 == '000'))	True
+AT	SYS_CR_systeminstrs	AT_SYS	((CRn == '0111') && (CRm IN {'100x'}))	(SysOp(op1,'0111',CRm,op2) == Sys_AT)
+BRB	SYS_CR_systeminstrs	BRB_SYS	(((FEAT_BRBE && (op1 == '001')) && (CRn == '0111')) && (CRm == '0010'))	(SysOp('001','0111','0010',op2) == Sys_BRB)
+GCSSS1	SYS_CR_systeminstrs	GCSSS1_SYS	((((FEAT_GCS && (op1 == '011')) && (CRn == '0111')) && (CRm == '0111')) && (op2 == '010'))	True
+GCSPOPCX	SYS_CR_systeminstrs	GCSPOPCX_SYS	((((FEAT_GCS && (op1 == '000')) && (CRn == '0111')) && (CRm == '0111')) && (op2 == '101'))	True
+DVP	SYS_CR_systeminstrs	DVP_SYS	((((FEAT_SPECRES && (op1 == '011')) && (CRn == '0111')) && (CRm == '0011')) && (op2 == '101'))	True
+CPP	SYS_CR_systeminstrs	CPP_SYS	((((FEAT_SPECRES && (op1 == '011')) && (CRn == '0111')) && (CRm == '0011')) && (op2 == '111'))	True
+GCSPOPX	SYS_CR_systeminstrs	GCSPOPX_SYS	((((FEAT_GCS && (op1 == '000')) && (CRn == '0111')) && (CRm == '0111')) && (op2 == '110'))	True
+GSB	SYS_CR_systeminstrs	GSB_SYS	(((FEAT_GCIE && (op1 == '000')) && (CRn == '1100')) && (CRm == '0000'))	(SysOp('000','1100','0000',op2) == Sys_GSB)
+GIC	SYS_CR_systeminstrs	GIC_SYS	((FEAT_GCIE && (CRn == '1100')) && (CRm IN {'0001','0010'}))	(SysOp(op1,'1100',CRm,op2) == Sys_GIC)
+APAS	SYS_CR_systeminstrs	APAS_SYS	((((FEAT_RME_GPC3 && (op1 == '110')) && (CRn == '0111')) && (CRm == '0000')) && (op2 == '000'))	True
+PLBI	SYS_CR_systeminstrs	PLBI_SYS	(FEAT_S1POE2 && (CRn == '1010'))	(SysOp(op1,'1010',CRm,op2) == Sys_PLBI)
+GCSPOPM	SYSL_RC_systeminstrs	GCSPOPM_SYSL	((((FEAT_GCS && (op1 == '011')) && (CRn == '0111')) && (CRm == '0111')) && (op2 == '001'))	True
+GCSSS2	SYSL_RC_systeminstrs	GCSSS2_SYSL	((((FEAT_GCS && (op1 == '011')) && (CRn == '0111')) && (CRm == '0111')) && (op2 == '011'))	True
+GICR	SYSL_RC_systeminstrs	GICR_SYSL	(((FEAT_GCIE && (op1 == '000')) && (CRn == '1100')) && (CRm == '0011'))	(SysLOp('000','1100','0011',op2) == Sysl_GICR)
+TLBIP	SYSP_CR_syspairinstrs	TLBIP_SYSP	(FEAT_SYSINSTR128 && (CRn IN {'100x'}))	(SysOp128(op1,CRn,CRm,op2) == Sys_TLBIP)
+CBLT	CBGT_32_regs	CBLT_regs	FEAT_CMPBR	False
+CBLE	CBGE_32_regs	CBLE_regs	FEAT_CMPBR	False
+CBLO	CBHI_32_regs	CBLO_regs	FEAT_CMPBR	False
+CBLS	CBHS_32_regs	CBLS_regs	FEAT_CMPBR	False
+CBLT	CBGT_64_regs	CBLT_regs	FEAT_CMPBR	False
+CBLE	CBGE_64_regs	CBLE_regs	FEAT_CMPBR	False
+CBLO	CBHI_64_regs	CBLO_regs	FEAT_CMPBR	False
+CBLS	CBHS_64_regs	CBLS_regs	FEAT_CMPBR	False
+CFLTGE	CFLTGT_32_imm	CFLTGE_imm	FEAT_CFLT	False
+CFLTLE	CFLTLT_32_imm	CFLTLE_imm	FEAT_CFLT	False
+CFLTHS	CFLTHI_32_imm	CFLTHS_imm	FEAT_CFLT	False
+CFLTLS	CFLTLO_32_imm	CFLTLS_imm	FEAT_CFLT	False
+CFLTZ	CFLTEQ_32_imm	CFLTZ_imm	(FEAT_CFLT && ((imm9h == '00000') && (imm9l == '0000')))	False
+CFLTNZ	CFLTNE_32_imm	CFLTNZ_imm	(FEAT_CFLT && ((imm9h == '00000') && (imm9l == '0000')))	False
+CFLTGE	CFLTGT_64_imm	CFLTGE_imm	FEAT_CFLT	False
+CFLTLE	CFLTLT_64_imm	CFLTLE_imm	FEAT_CFLT	False
+CFLTHS	CFLTHI_64_imm	CFLTHS_imm	FEAT_CFLT	False
+CFLTLS	CFLTLO_64_imm	CFLTLS_imm	FEAT_CFLT	False
+CFLTZ	CFLTEQ_64_imm	CFLTZ_imm	(FEAT_CFLT && ((imm9h == '00000') && (imm9l == '0000')))	False
+CFLTNZ	CFLTNE_64_imm	CFLTNZ_imm	(FEAT_CFLT && ((imm9h == '00000') && (imm9l == '0000')))	False
+CFLTLT	CFLTGT_32_regs	CFLTLT_regs	FEAT_CFLT	False
+CFLTLE	CFLTGE_32_regs	CFLTLE_regs	FEAT_CFLT	False
+CFLTLO	CFLTHI_32_regs	CFLTLO_regs	FEAT_CFLT	False
+CFLTLS	CFLTHS_32_regs	CFLTLS_regs	FEAT_CFLT	False
+CFLTLT	CFLTGT_64_regs	CFLTLT_regs	FEAT_CFLT	False
+CFLTLE	CFLTGE_64_regs	CFLTLE_regs	FEAT_CFLT	False
+CFLTLO	CFLTHI_64_regs	CFLTLO_regs	FEAT_CFLT	False
+CFLTLS	CFLTHS_64_regs	CFLTLS_regs	FEAT_CFLT	False
+CBGE	CBGT_32_imm	CBGE_imm	FEAT_CMPBR	False
+CBLE	CBLT_32_imm	CBLE_imm	FEAT_CMPBR	False
+CBHS	CBHI_32_imm	CBHS_imm	FEAT_CMPBR	False
+CBLS	CBLO_32_imm	CBLS_imm	FEAT_CMPBR	False
+CBGE	CBGT_64_imm	CBGE_imm	FEAT_CMPBR	False
+CBLE	CBLT_64_imm	CBLE_imm	FEAT_CMPBR	False
+CBHS	CBHI_64_imm	CBHS_imm	FEAT_CMPBR	False
+CBLS	CBLO_64_imm	CBLS_imm	FEAT_CMPBR	False
+STTADD	LDTADD_32_memop_unpriv	STTADD_LDTADD	(FEAT_LSUI && ((A == '0') && (Rt == '11111')))	True
+STTCLR	LDTCLR_32_memop_unpriv	STTCLR_LDTCLR	(FEAT_LSUI && ((A == '0') && (Rt == '11111')))	True
+STTSET	LDTSET_32_memop_unpriv	STTSET_LDTSET	(FEAT_LSUI && ((A == '0') && (Rt == '11111')))	True
+STTADDL	LDTADDL_32_memop_unpriv	STTADD_LDTADD	(FEAT_LSUI && ((A == '0') && (Rt == '11111')))	True
+STTCLRL	LDTCLRL_32_memop_unpriv	STTCLR_LDTCLR	(FEAT_LSUI && ((A == '0') && (Rt == '11111')))	True
+STTSETL	LDTSETL_32_memop_unpriv	STTSET_LDTSET	(FEAT_LSUI && ((A == '0') && (Rt == '11111')))	True
+STTADD	LDTADD_64_memop_unpriv	STTADD_LDTADD	(FEAT_LSUI && ((A == '0') && (Rt == '11111')))	True
+STTCLR	LDTCLR_64_memop_unpriv	STTCLR_LDTCLR	(FEAT_LSUI && ((A == '0') && (Rt == '11111')))	True
+STTSET	LDTSET_64_memop_unpriv	STTSET_LDTSET	(FEAT_LSUI && ((A == '0') && (Rt == '11111')))	True
+STTADDL	LDTADDL_64_memop_unpriv	STTADD_LDTADD	(FEAT_LSUI && ((A == '0') && (Rt == '11111')))	True
+STTCLRL	LDTCLRL_64_memop_unpriv	STTCLR_LDTCLR	(FEAT_LSUI && ((A == '0') && (Rt == '11111')))	True
+STTSETL	LDTSETL_64_memop_unpriv	STTSET_LDTSET	(FEAT_LSUI && ((A == '0') && (Rt == '11111')))	True
+STADDB	LDADDB_32_memop	STADDB_LDADDB	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STCLRB	LDCLRB_32_memop	STCLRB_LDCLRB	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STEORB	LDEORB_32_memop	STEORB_LDEORB	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STSETB	LDSETB_32_memop	STSETB_LDSETB	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STSMAXB	LDSMAXB_32_memop	STSMAXB_LDSMAXB	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STSMINB	LDSMINB_32_memop	STSMINB_LDSMINB	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STUMAXB	LDUMAXB_32_memop	STUMAXB_LDUMAXB	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STUMINB	LDUMINB_32_memop	STUMINB_LDUMINB	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STADDLB	LDADDLB_32_memop	STADDB_LDADDB	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STCLRLB	LDCLRLB_32_memop	STCLRB_LDCLRB	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STEORLB	LDEORLB_32_memop	STEORB_LDEORB	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STSETLB	LDSETLB_32_memop	STSETB_LDSETB	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STSMAXLB	LDSMAXLB_32_memop	STSMAXB_LDSMAXB	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STSMINLB	LDSMINLB_32_memop	STSMINB_LDSMINB	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STUMAXLB	LDUMAXLB_32_memop	STUMAXB_LDUMAXB	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STUMINLB	LDUMINLB_32_memop	STUMINB_LDUMINB	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STADDH	LDADDH_32_memop	STADDH_LDADDH	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STCLRH	LDCLRH_32_memop	STCLRH_LDCLRH	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STEORH	LDEORH_32_memop	STEORH_LDEORH	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STSETH	LDSETH_32_memop	STSETH_LDSETH	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STSMAXH	LDSMAXH_32_memop	STSMAXH_LDSMAXH	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STSMINH	LDSMINH_32_memop	STSMINH_LDSMINH	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STUMAXH	LDUMAXH_32_memop	STUMAXH_LDUMAXH	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STUMINH	LDUMINH_32_memop	STUMINH_LDUMINH	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STADDLH	LDADDLH_32_memop	STADDH_LDADDH	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STCLRLH	LDCLRLH_32_memop	STCLRH_LDCLRH	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STEORLH	LDEORLH_32_memop	STEORH_LDEORH	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STSETLH	LDSETLH_32_memop	STSETH_LDSETH	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STSMAXLH	LDSMAXLH_32_memop	STSMAXH_LDSMAXH	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STSMINLH	LDSMINLH_32_memop	STSMINH_LDSMINH	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STUMAXLH	LDUMAXLH_32_memop	STUMAXH_LDUMAXH	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STUMINLH	LDUMINLH_32_memop	STUMINH_LDUMINH	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STADD	LDADD_32_memop	STADD_LDADD	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STCLR	LDCLR_32_memop	STCLR_LDCLR	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STEOR	LDEOR_32_memop	STEOR_LDEOR	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STSET	LDSET_32_memop	STSET_LDSET	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STSMAX	LDSMAX_32_memop	STSMAX_LDSMAX	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STSMIN	LDSMIN_32_memop	STSMIN_LDSMIN	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STUMAX	LDUMAX_32_memop	STUMAX_LDUMAX	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STUMIN	LDUMIN_32_memop	STUMIN_LDUMIN	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STADDL	LDADDL_32_memop	STADD_LDADD	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STCLRL	LDCLRL_32_memop	STCLR_LDCLR	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STEORL	LDEORL_32_memop	STEOR_LDEOR	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STSETL	LDSETL_32_memop	STSET_LDSET	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STSMAXL	LDSMAXL_32_memop	STSMAX_LDSMAX	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STSMINL	LDSMINL_32_memop	STSMIN_LDSMIN	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STUMAXL	LDUMAXL_32_memop	STUMAX_LDUMAX	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STUMINL	LDUMINL_32_memop	STUMIN_LDUMIN	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STADD	LDADD_64_memop	STADD_LDADD	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STCLR	LDCLR_64_memop	STCLR_LDCLR	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STEOR	LDEOR_64_memop	STEOR_LDEOR	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STSET	LDSET_64_memop	STSET_LDSET	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STSMAX	LDSMAX_64_memop	STSMAX_LDSMAX	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STSMIN	LDSMIN_64_memop	STSMIN_LDSMIN	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STUMAX	LDUMAX_64_memop	STUMAX_LDUMAX	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STUMIN	LDUMIN_64_memop	STUMIN_LDUMIN	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STADDL	LDADDL_64_memop	STADD_LDADD	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STCLRL	LDCLRL_64_memop	STCLR_LDCLR	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STEORL	LDEORL_64_memop	STEOR_LDEOR	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STSETL	LDSETL_64_memop	STSET_LDSET	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STSMAXL	LDSMAXL_64_memop	STSMAX_LDSMAX	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STSMINL	LDSMINL_64_memop	STSMIN_LDSMIN	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STUMAXL	LDUMAXL_64_memop	STUMAX_LDUMAX	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+STUMINL	LDUMINL_64_memop	STUMIN_LDUMIN	(FEAT_LSE && ((A == '0') && (Rt == '11111')))	True
+LSL	LSLV_32_dp_2src	LSL_LSLV	True	True
+LSR	LSRV_32_dp_2src	LSR_LSRV	True	True
+ASR	ASRV_32_dp_2src	ASR_ASRV	True	True
+ROR	RORV_32_dp_2src	ROR_RORV	True	True
+LSL	LSLV_64_dp_2src	LSL_LSLV	True	True
+LSR	LSRV_64_dp_2src	LSR_LSRV	True	True
+ASR	ASRV_64_dp_2src	ASR_ASRV	True	True
+ROR	RORV_64_dp_2src	ROR_RORV	True	True
+CMPP	SUBPS_64S_dp_2src	CMPP_SUBPS	(FEAT_MTE && ((S == '1') && (Rd == '11111')))	True
+REV64	REV_64_dp_1src	REV64_REV	True	False
+MOV	ORR_32_log_shift	MOV_ORR_log_shift	(((shift == '00') && (imm6 == '000000')) && (Rn == '11111'))	True
+MVN	ORN_32_log_shift	MVN_ORN_log_shift	(Rn == '11111')	True
+TST	ANDS_32_log_shift	TST_ANDS_log_shift	(Rd == '11111')	True
+MOV	ORR_64_log_shift	MOV_ORR_log_shift	(((shift == '00') && (imm6 == '000000')) && (Rn == '11111'))	True
+MVN	ORN_64_log_shift	MVN_ORN_log_shift	(Rn == '11111')	True
+TST	ANDS_64_log_shift	TST_ANDS_log_shift	(Rd == '11111')	True
+CMN	ADDS_32_addsub_shift	CMN_ADDS_addsub_shift	(Rd == '11111')	True
+NEG	SUB_32_addsub_shift	NEG_SUB_addsub_shift	(Rn == '11111')	True
+NEGS	SUBS_32_addsub_shift	NEGS_SUBS_addsub_shift	((Rn == '11111') && (Rd != '11111'))	True
+CMP	SUBS_32_addsub_shift	CMP_SUBS_addsub_shift	(Rd == '11111')	True
+CMN	ADDS_64_addsub_shift	CMN_ADDS_addsub_shift	(Rd == '11111')	True
+NEG	SUB_64_addsub_shift	NEG_SUB_addsub_shift	(Rn == '11111')	True
+NEGS	SUBS_64_addsub_shift	NEGS_SUBS_addsub_shift	((Rn == '11111') && (Rd != '11111'))	True
+CMP	SUBS_64_addsub_shift	CMP_SUBS_addsub_shift	(Rd == '11111')	True
+CMN	ADDS_32S_addsub_ext	CMN_ADDS_addsub_ext	(Rd == '11111')	True
+CMP	SUBS_32S_addsub_ext	CMP_SUBS_addsub_ext	(Rd == '11111')	True
+CMN	ADDS_64S_addsub_ext	CMN_ADDS_addsub_ext	(Rd == '11111')	True
+CMP	SUBS_64S_addsub_ext	CMP_SUBS_addsub_ext	(Rd == '11111')	True
+NGC	SBC_32_addsub_carry	NGC_SBC	(Rn == '11111')	True
+NGCS	SBCS_32_addsub_carry	NGCS_SBCS	(Rn == '11111')	True
+NGC	SBC_64_addsub_carry	NGC_SBC	(Rn == '11111')	True
+NGCS	SBCS_64_addsub_carry	NGCS_SBCS	(Rn == '11111')	True
+CSET	CSINC_32_condsel	CSET_CSINC	(((Rm == '11111') && !(cond IN {'111x'})) && (Rn == '11111'))	True
+CINC	CSINC_32_condsel	CINC_CSINC	(((Rm != '11111') && !(cond IN {'111x'})) && (Rn != '11111'))	(Rn == Rm)
+CSETM	CSINV_32_condsel	CSETM_CSINV	(((Rm == '11111') && !(cond IN {'111x'})) && (Rn == '11111'))	True
+CINV	CSINV_32_condsel	CINV_CSINV	(((Rm != '11111') && !(cond IN {'111x'})) && (Rn != '11111'))	(Rn == Rm)
+CNEG	CSNEG_32_condsel	CNEG_CSNEG	!(cond IN {'111x'})	(Rn == Rm)
+CSET	CSINC_64_condsel	CSET_CSINC	(((Rm == '11111') && !(cond IN {'111x'})) && (Rn == '11111'))	True
+CINC	CSINC_64_condsel	CINC_CSINC	(((Rm != '11111') && !(cond IN {'111x'})) && (Rn != '11111'))	(Rn == Rm)
+CSETM	CSINV_64_condsel	CSETM_CSINV	(((Rm == '11111') && !(cond IN {'111x'})) && (Rn == '11111'))	True
+CINV	CSINV_64_condsel	CINV_CSINV	(((Rm != '11111') && !(cond IN {'111x'})) && (Rn != '11111'))	(Rn == Rm)
+CNEG	CSNEG_64_condsel	CNEG_CSNEG	!(cond IN {'111x'})	(Rn == Rm)
+MUL	MADD_32A_dp_3src	MUL_MADD	(Ra == '11111')	True
+MNEG	MSUB_32A_dp_3src	MNEG_MSUB	(Ra == '11111')	True
+MUL	MADD_64A_dp_3src	MUL_MADD	(Ra == '11111')	True
+MNEG	MSUB_64A_dp_3src	MNEG_MSUB	(Ra == '11111')	True
+SMULL	SMADDL_64WA_dp_3src	SMULL_SMADDL	(Ra == '11111')	True
+SMNEGL	SMSUBL_64WA_dp_3src	SMNEGL_SMSUBL	(Ra == '11111')	True
+UMULL	UMADDL_64WA_dp_3src	UMULL_UMADDL	(Ra == '11111')	True
+UMNEGL	UMSUBL_64WA_dp_3src	UMNEGL_UMSUBL	(Ra == '11111')	True
+MOV	DUP_asisdone_only	MOV_DUP_advsimd_elt	FEAT_AdvSIMD	True
+MOV	UMOV_asimdins_W_w	MOV_UMOV_advsimd	(FEAT_AdvSIMD && (imm5 IN {'xx100'}))	True
+MOV	INS_asimdins_IR_r	MOV_INS_advsimd_gen	FEAT_AdvSIMD	True
+MOV	UMOV_asimdins_X_x	MOV_UMOV_advsimd	(FEAT_AdvSIMD && (imm5 IN {'x1000'}))	True
+MOV	INS_asimdins_IV_v	MOV_INS_advsimd_elt	FEAT_AdvSIMD	True
+MVN	NOT_asimdmisc_R	MVN_NOT_advsimd	FEAT_AdvSIMD	True
+MOV	ORR_asimdsame_only	MOV_ORR_advsimd_reg	FEAT_AdvSIMD	(Rm == Rn)
+SXTL	SSHLL_asimdshf_L	SXTL_SSHLL_advsimd	(((immh != '0000') && (FEAT_AdvSIMD && (immh != '0000'))) && (immb == '000'))	(BitCount(immh) == 1)
+UXTL	USHLL_asimdshf_L	UXTL_USHLL_advsimd	(((immh != '0000') && (FEAT_AdvSIMD && (immh != '0000'))) && (immb == '000'))	(BitCount(immh) == 1)

@@ -7,6 +7,7 @@
 #define S1_TTBR1 ARM64_SYS_REG(3, 0, 2, 0, 1)
 #define S1_MAIR ARM64_SYS_REG(3, 0, 10, 2, 0)
 #define S1_VBAR ARM64_SYS_REG(3, 0, 12, 0, 0)
+#define S1_PAR  ARM64_SYS_REG(3, 0, 7, 4, 0)
 #define S1_ESR  ARM64_SYS_REG(3, 0, 5, 2, 0)
 #define S1_FAR  ARM64_SYS_REG(3, 0, 6, 0, 0)
 #define S1_TCR_VALUE 0x280993519ULL
@@ -43,6 +44,124 @@ static void stage1_abort(int fd, __u64 esr, __u64 va)
 	assert(get64(fd, PSTATE) == ((state & 0xf0000000ULL) | 0x3c5));
 }
 
+/* Query each permission independently. An AT operation must not fetch
+ * the target, update AF, mark a dirty page, or take a data abort. */
+static void test_at(int vm, int fd, unsigned char *ram)
+{
+	struct sh_cpu *cpu = ((struct sh_vcpu_file *)fds[fd]->private_data)->cpu;
+	struct sh_vm_file *owner_vm = fds[vm]->private_data;
+	__u64 *l1 = (void *)ram, *l2 = (void *)(ram + 4096), *l3 = (void *)(ram + 8192);
+	__u64 *root = (void *)(ram + 0x6000);
+	__u32 *query = (void *)(ram + 0x3060);
+	const __u64 high = 0xffffa38000000000ULL | S1_DATA;
+	const __u64 tagged = (high & 0x00ffffffffffffffULL) | 0xab00000000000000ULL;
+	const __u64 success = 0xff00000000204980ULL;
+	const __u64 mair = 0xaa000000000004ffULL;
+	__u64 bits = ~0ULL, ipa, before = cpu->stats.stage1_faults;
+	struct kvm_dirty_log log = { .slot = 0, .dirty_bitmap = &bits };
+	const struct {
+		__u64 va, desc, expected;
+		unsigned int op;
+	} cases[] = {
+		{ S1_DATA + 17, 0x204703, success, 0 },
+		{ S1_DATA, 0x204703, success, 1 },
+		{ S1_DATA, 0x204703, 0x81f, 2 },
+		{ S1_DATA, 0x204703, 0x81f, 3 },
+		{ S1_DATA, 0x2047c3, success, 2 },
+		{ S1_DATA, 0x2047c3, 0x81f, 1 },
+		{ S1_DATA, 0x204743, success, 3 },
+		{ S1_DATA, 0x204383, 0x817, 3 }, /* AF before AP */
+		{ S1_DATA, 0, 0x80f, 0 },
+		{ S1_DATA, (1ULL << 40) | 0x703, 0x807, 0 },
+		{ S1_DATA, 0x20441f, 0xaa00000000204800ULL, 1 }, /* MAIR[7] */
+		{ S1_DEV + 8, 0, 0x0400000010000900ULL, 1 },
+		{ S1_VA - 4096, 0, 0x80d, 0 },
+		{ 0, 0, 0x80b, 0 },
+		{ 1ULL << 39, 0, 0x809, 0 },
+		{ (1ULL << 56) | S1_DATA, 0, 0x809, 0 }, /* TBI off: VA outside range */
+		{ 0x40204abc, 0, success, 1 }, /* L1 block */
+		{ S1_VA + 0x204abc, 0, success, 1 }, /* L2 block */
+		{ S1_VA + 0x400000, 0, 0x82f, 0 }, /* absent table */
+	};
+
+	l1[1] = 0x701;
+	l2[2] = 0x200701;
+	l2[3] = MMIO | 3;
+	query[1] = 0xd5033fdf; /* ISB */
+	query[2] = 0xd5387402; /* MRS X2, PAR_EL1 */
+	query[3] = 0xd503207f; /* WFI */
+	for (size_t i = 0; i < ARRAY_SIZE(cases); ++i) {
+		__u64 state = 0xa00003c4U | (i & 1);
+
+		query[0] = 0xd5087801 | (cases[i].op << 5);
+		l3[1] = cases[i].desc;
+		stage1_reset(fd, state, S1_VA + 96, cases[i].va);
+		set64(fd, SCTLR, 5);
+		set64(fd, S1_MAIR, mair);
+		set64(fd, S1_PAR, ~0ULL);
+		set64(fd, S1_ESR, 123);
+		set64(fd, S1_FAR, 456);
+		set64(fd, CORE(elr_el1), 0x7890);
+		set64(fd, CORE(spsr[0]), 0x3c4);
+		fault = ram + 0x4000; /* a true load/store would fail */
+		assert(IO(fd, KVM_RUN, 0) == -EAGAIN);
+		fault = NULL;
+		assert(get64(fd, PC) == S1_VA + 112 && get64(fd, PSTATE) == state);
+		assert(get64(fd, S1_PAR) == cases[i].expected && get64(fd, X(2)) == cases[i].expected);
+		assert(get64(fd, S1_ESR) == 123 && get64(fd, S1_FAR) == 456);
+		assert(get64(fd, CORE(elr_el1)) == 0x7890 && get64(fd, CORE(spsr[0])) == 0x3c4);
+		assert(get64(fd, X(1)) == cases[i].va && l3[1] == cases[i].desc);
+	}
+	l1[1] = l2[2] = l2[3] = 0;
+	l3[1] = 0x204703;
+	query[0] = 0xd5087801;
+	/* With a bad TTBR1 root, only an in-range query gets an address
+	 * size fault. A VA in the gap faults before checking the root. */
+	for (unsigned int gap = 0; gap <= 1; gap++) {
+		__u64 va = 0xffffff8000000000ULL | S1_DATA;
+
+		if (gap)
+			va &= ~(1ULL << 54); /* Still selects TTBR1 via bit 55. */
+		stage1_reset(fd, 5, S1_VA + 96, va);
+		set64(fd, S1_TCR, S1_TCR_VALUE & ~(1ULL << 23));
+		set64(fd, S1_TTBR1, 1ULL << 40);
+		assert(IO(fd, KVM_RUN, 0) == -EAGAIN);
+		assert(get64(fd, S1_PAR) == (gap ? 0x809 : 0x801));
+	}
+	stage1_reset(fd, 5, S1_VA + 96, S1_DATA);
+	set64(fd, S1_PAR, 0xfeed);
+	fault = &l3[1]; /* host descriptor copy error is not a guest fault */
+	assert(IO(fd, KVM_RUN, 0) == -EFAULT && get64(fd, S1_PAR) == 0xfeed);
+	fault = NULL;
+	assert(get64(fd, PC) == S1_VA + 96 && IO(fd, KVM_RUN, 0) == -EAGAIN);
+	assert(get64(fd, S1_PAR) == 0x4400000000204900ULL); /* C=0 */
+	root[0] = root[(high >> 39) & 511] = S1_ROOT | 3;
+	stage1_reset(fd, 5, S1_VA + 96, tagged);
+	set64(fd, SCTLR, 5);
+	set64(fd, S1_TTBR, S1_ROOT + 0x6000);
+	set64(fd, S1_TTBR1, S1_ROOT + 0x6000);
+	set64(fd, S1_TCR, 0x500072b5503510ULL);
+	assert(IO(fd, KVM_RUN, 0) == -EAGAIN && get64(fd, S1_PAR) == success);
+	root[0] = root[(high >> 39) & 511] = 0;
+	/* Directly verify that AT neither consumes nor replaces a warm entry. */
+	stage1_reset(fd, 5, S1_VA + 96, S1_DATA);
+	assert(!sh_resolve(&owner_vm->vm, cpu, SH_LOAD, S1_DATA, &ipa) && ipa == 0x204000);
+	__typeof__(cpu->tlb) saved = cpu->tlb;
+	l3[1] = 0x206743;
+	assert(sh_at_s1(&owner_vm->vm, cpu, 0xd5087801) == SH_ADVANCE);
+	assert(cpu->sys.par == 0x4400000000206900ULL);
+	for (unsigned int bit = 61; bit <= 62; ++bit) {
+		l2[1] |= 1ULL << bit;
+		assert(sh_at_s1(&owner_vm->vm, cpu, bit == 61 ? 0xd5087841 : 0xd5087821) == SH_ADVANCE);
+		assert(cpu->sys.par == 0x81f);
+		l2[1] = 0x202003;
+	}
+	assert(!memcmp(&saved, &cpu->tlb, sizeof(saved)));
+	l3[1] = 0x204703;
+	assert(cpu->stats.stage1_faults == before && !IO(vm, KVM_GET_DIRTY_LOG, &log) && !bits);
+	puts("PASS AT S1E0/1 R/W, PAR attributes, APTable, 39/48-bit, blocks, TBI, host fault and untouched TLB/RAM");
+}
+
 static void test_stage1(void)
 {
 	extern const __u32 sh_proto[12], sh_s1_regs[5], sh_s1_user[5];
@@ -59,7 +178,7 @@ static void test_stage1(void)
 	__u64 *l1 = (void *)ram, *l2 = (void *)(ram + 4096), *l3 = (void *)(ram + 8192);
 	__u32 *code = (void *)(ram + 0x3000), *vectors = (void *)(ram + 0x5000);
 	__u64 *data = (void *)(ram + 0x4000);
-	const __u64 invalid_tcr[] = { 0, 15, 40, 25 | 1 << 6, 25 | 1 << 7, 25 | 1 << 12,
+	const __u64 invalid_tcr[] = { 0, 15, 40, 25 | 1 << 6, 25 | 1 << 12,
 		25 | 1 << 14, 25 | 2 << 14, 25 | 3 << 14, 25 | 3ULL << 32, 25 | 1ULL << 35,
 		25 | 1ULL << 39, 25 | 1ULL << 40, 25 | 1ULL << 59 };
 	int counter = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
@@ -74,6 +193,7 @@ static void test_stage1(void)
 	l3[2] = MMIO | 0x0060000000000407ULL; /* device RW XN */
 	l3[3] = 0x205783; /* vectors RO */
 	vectors[0] = vectors[0x200 / 4] = vectors[0x400 / 4] = 0xd503207f; /* WFI */
+	test_at(vm, fd, ram);
 	code[0] = sh_widths[6]; /* str x0, [x1] */
 	code[1] = sh_widths[7]; /* ldr x2, [x1] */
 	code[2] = 0xd503207f;
@@ -99,6 +219,34 @@ static void test_stage1(void)
 		data[0] = 0x4242;
 		assert(IO(fd, KVM_RUN, 0) == -EAGAIN && get64(fd, X(2)) == data[0]);
 		assert(get64(fd, PC) == high + 12);
+		/* Both EPD bits block cold access, but the opposite VA half can
+		 * still run an exception vector with the original ELR/FAR. */
+		for (unsigned int epd1 = 0; epd1 <= 1; ++epd1) {
+			__u64 live = epd1 ? S1_VA : high, blocked = epd1 ? high : S1_VA;
+			__u64 tcr = 0x32b5593519ULL | (1ULL << (epd1 ? 23 : 7));
+
+			for (unsigned int fetch = 0; fetch <= 1; ++fetch) {
+				__u64 pc = fetch ? blocked + 4 : live + 4;
+				__u64 far = fetch ? pc : blocked + 4096;
+
+				stage1_reset(fd, 5, pc, far);
+				set64(fd, S1_TTBR1, S1_ROOT + 0x7000);
+				set64(fd, S1_TCR, tcr);
+				set64(fd, S1_VBAR, live + (S1_VEC - S1_VA));
+				assert(IO(fd, KVM_RUN, 0) == -EAGAIN);
+				assert(get64(fd, PC) == live + (S1_VEC - S1_VA) + 0x204);
+				assert(get64(fd, S1_ESR) == (fetch ? 0x86000004 : 0x96000004));
+				assert(get64(fd, S1_FAR) == far && get64(fd, CORE(elr_el1)) == pc);
+			}
+		}
+		/* TnSZ=39 uses a 128-byte L2 root, not a page-aligned base. */
+		upper[16] = 0x202003;
+		stage1_reset(fd, 5, 4, 4096);
+		set64(fd, S1_TCR, (S1_TCR_VALUE & ~63ULL) | 39);
+		set64(fd, S1_TTBR, 0x1234000000207081ULL);
+		assert(IO(fd, KVM_RUN, 0) == -EAGAIN && get64(fd, X(2)) == data[0]);
+		assert(get64(fd, PC) == 12 && !get64(fd, S1_ESR));
+		upper[16] = 0;
 		stage1_reset(fd, 5, S1_VA + 4, S1_DATA | (0xabULL << 56));
 		set64(fd, S1_TCR, S1_TCR_VALUE | (1ULL << 37));
 		assert(IO(fd, KVM_RUN, 0) == -EAGAIN && get64(fd, X(2)) == data[0]);
@@ -121,7 +269,7 @@ static void test_stage1(void)
 		set64(fd, S1_TTBR, S1_ROOT + 0x6000);
 		set64(fd, S1_TTBR1, S1_ROOT + 0x6000);
 		set64(fd, S1_TCR, tcr);
-		stage1_abort(fd, 0x86000000, tagged - 4096);
+		stage1_abort(fd, 0x86000004, tagged - 4096);
 		/* Ubuntu 26.04.1 sets TCMA1 at MMU enable. Check a low fetch,
 		 * high tagged load, and that TCMA cannot replace TBI or defeat TBID. */
 		stage1_reset(fd, 5, S1_VA + 4, tagged);
@@ -134,10 +282,10 @@ static void test_stage1(void)
 		set64(fd, S1_TTBR, S1_ROOT + 0x6000);
 		set64(fd, S1_TTBR1, S1_ROOT + 0x6000);
 		set64(fd, S1_TCR, tcr | (1ULL << 58));
-		stage1_abort(fd, 0x86000000, tagged - 4096);
+		stage1_abort(fd, 0x86000004, tagged - 4096);
 		stage1_reset(fd, 5, S1_VA + 4, S1_DATA | (0xabULL << 56));
 		set64(fd, S1_TCR, S1_TCR_VALUE | (1ULL << 57));
-		stage1_abort(fd, 0x96000000, S1_DATA | (0xabULL << 56));
+		stage1_abort(fd, 0x96000004, S1_DATA | (0xabULL << 56));
 		root[0] = root[(wide >> 39) & 511] = 0;
 		data[0] = 0;
 	}
@@ -163,9 +311,9 @@ static void test_stage1(void)
 		set64(fd, S1_TCR, invalid_tcr[i]);
 		assert(IO(fd, KVM_RUN, 0) == -EOPNOTSUPP && get64(fd, PC) == S1_VA);
 	}
-	stage1_reset(fd, 5, S1_VA, S1_DATA);
-	set64(fd, S1_TTBR, S1_ROOT + 8);
-	assert(IO(fd, KVM_RUN, 0) == -EOPNOTSUPP && !get64(fd, S1_ESR));
+	stage1_reset(fd, 5, S1_VA + 4, S1_DATA);
+	set64(fd, S1_TTBR, S1_ROOT + 9); /* Bits below a full root's BADDR, including CnP. */
+	assert(IO(fd, KVM_RUN, 0) == -EAGAIN && !get64(fd, S1_ESR));
 	/* Leaf changes are visible between accesses. Bit 20 belongs to the
 	 * output address. The last naturally aligned word stays in one page.
 	 */
@@ -206,7 +354,19 @@ static void test_stage1(void)
 	stage1_reset(fd, 0xa0000005, S1_VA, S1_VA + 0x4000);
 	stage1_abort(fd, 0x96000047, S1_VA + 0x4000);
 	stage1_reset(fd, 5, S1_VA + 4, 1ULL << 39);
-	stage1_abort(fd, 0x96000000, 1ULL << 39);
+	stage1_abort(fd, 0x96000004, 1ULL << 39);
+	/* A load using TTBR1 observes the same priority as AT. Keep the
+	 * instructions and exception vector in the valid TTBR0 range. */
+	for (unsigned int gap = 0; gap <= 1; gap++) {
+		__u64 va = 0xffffff8000000000ULL | S1_DATA;
+
+		if (gap)
+			va &= ~(1ULL << 54);
+		stage1_reset(fd, 5, S1_VA + 4, va);
+		set64(fd, S1_TCR, S1_TCR_VALUE & ~(1ULL << 23));
+		set64(fd, S1_TTBR1, 1ULL << 40);
+		stage1_abort(fd, gap ? 0x96000004 : 0x96000000, va);
+	}
 	l2[2] = 0x201701; /* bad 2 MiB alignment */
 	stage1_reset(fd, 5, S1_VA, S1_VA + 0x200000);
 	stage1_abort(fd, 0x96000046, S1_VA + 0x200000);
@@ -248,7 +408,7 @@ static void test_stage1(void)
 	l3[0] = 0x203743; /* EL0 writable */
 	stage1_reset(fd, 5, S1_VA, S1_DATA);
 	stage1_abort(fd, 0x8600000f, S1_VA);
-	l3[0] = 0x2037c3; /* EL0 can execute but cannot access data */
+	l3[0] = 0x2037c3; /* EL0 RO code; data page remains privileged-only */
 	/* UCI disabled traps before the inaccessible address is resolved.
 	 * With UCI, the data abort reports CM and retains the original VA. */
 	for (int ic = 0; ic < 2; ++ic) {
@@ -267,10 +427,19 @@ static void test_stage1(void)
 	stage1_reset(fd, 0, S1_VA, S1_DATA);
 	stage1_abort(fd, 0x8200000f, S1_VA);
 	l3[0] = 0x2037c3;
-	for (unsigned int bit = 60; bit <= 61; bit++) {
-		l1[256] = 0x201003 | (1ULL << bit); /* UXNTable, APTable no EL0 */
-		stage1_reset(fd, 0, S1_VA, S1_DATA);
-		stage1_abort(fd, 0x8200000f, S1_VA);
+	l1[256] = 0x201003 | (1ULL << 60); /* UXNTable denies fetch */
+	stage1_reset(fd, 0, S1_VA, S1_DATA);
+	stage1_abort(fd, 0x8200000f, S1_VA);
+	/* APTable or leaf AP can deny EL0 data access without denying EL0
+	 * fetch. WXN tests the write permission of the executing EL. */
+	for (unsigned int i = 0; i < 2; i++) {
+		l1[256] = 0x201003 | (i ? 0 : 1ULL << 61);
+		l3[0] = i ? 0x203703 : 0x2037c3; /* leaf AP=00, or APTable=01 */
+		for (unsigned int store = 0; store < 2; store++) {
+			stage1_reset(fd, 0, S1_VA + (store ? 0 : 4), S1_VA);
+			set64(fd, SCTLR, 1 | (1 << 19));
+			stage1_abort(fd, store ? 0x9200004f : 0x9200000f, S1_VA);
+		}
 	}
 	l1[256] = 0x201003;
 	l3[0] = 0x203783;

@@ -2,9 +2,12 @@
 KDIR ?= $(CURDIR)/ddk/opt/ddk/kdir/android14-6.1
 export KDIR
 
-.PHONY: check check-kernel modules
+.PHONY: check check-kernel modules hyp-window
 check check-kernel:
 	$(MAKE) -C el1kvm $@
 
 modules:
 	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/el1kvm" ARCH=arm64 LLVM=1 CONFIG_DEBUG_INFO_BTF_MODULES= modules
+
+hyp-window:
+	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/el1kvm" ARCH=arm64 LLVM=1 EL1KVM_WINDOW_ONLY=1 hyp_window.o entry.o

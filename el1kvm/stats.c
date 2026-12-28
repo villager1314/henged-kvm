@@ -25,6 +25,20 @@ static const struct sh_metric sh_vm_metrics[] = {
 	METRIC(vm, el1_notifier_calls), METRIC(vm, el1_notifier_hits), METRIC(vm, el1_notifier_stale),
 	METRIC(vm, el1_notifier_clear), METRIC(vm, el1_notifier_unmap), METRIC(vm, el1_notifier_protect),
 	METRIC(vm, el1_pin_retries), METRIC(vm, el1_pin_stale),
+#ifdef SH_GHOST_AUDIT
+	METRIC(vm, el1_gpt_verified), METRIC(vm, el1_gpt_alias), METRIC(vm, el1_gpt_mismatch),
+	METRIC(vm, el1_gpt_epochs), METRIC(vm, el1_gpt_stale),
+#ifdef SH_GHOST_LEAF
+	METRIC(vm, el1_gpt_published), METRIC(vm, el1_gpt_retries),
+	METRIC(vm, el1_gpt_tables), METRIC(vm, el1_gpt_reprotected),
+	METRIC(vm, el1_gpt_desc_reads), METRIC(vm, el1_gpt_table_aliases),
+	METRIC(vm, el1_gpt_dormant), METRIC(vm, el1_gpt_rearmed), METRIC(vm, el1_gpt_dormant_writes),
+	METRIC(vm, el1_gpt_str), METRIC(vm, el1_gpt_native),
+	METRIC(vm, el1_gpt_swap), METRIC(vm, el1_gpt_cas),
+	METRIC(vm, el1_gpt_stlr), METRIC(vm, el1_gpt_cas32), METRIC(vm, el1_gpt_sub32),
+	METRIC(vm, el1_gpt_failed), METRIC(vm, el1_gpt_zva), METRIC(vm, el1_gpt_stlr_small),
+#endif
+#endif
 #endif
 };
 static const struct sh_metric sh_cpu_metrics[] = {
@@ -43,6 +57,11 @@ static const struct sh_metric sh_cpu_metrics[] = {
 	METRIC(cpu, el1_resume_ns), METRIC(cpu, el1_ic_all_ns),
 	METRIC(cpu, el1_relocks), METRIC(cpu, el1_contended),
 	METRIC(cpu, el1_wait_wakes),
+	METRIC(cpu, el1_decode_hits), METRIC(cpu, el1_decode_misses),
+	METRIC(cpu, el1_cntpct_reads), METRIC(cpu, el1_cntvct_reads),
+	METRIC(cpu, el1_timer_reads), METRIC(cpu, el1_local_timer),
+	METRIC(cpu, el1_virt_gicc), METRIC(cpu, el1_virt_gicd),
+	METRIC(cpu, el1_virt_iar), METRIC(cpu, el1_virt_eoir),
 	METRIC(cpu, el1_view_clear_ns), METRIC(cpu, el1_walk_ns),
 	METRIC(cpu, el1_bind_ns), METRIC(cpu, el1_compare_ns),
 	METRIC(cpu, el1_view_hits), METRIC(cpu, el1_view_misses),
@@ -65,6 +84,7 @@ static const struct sh_metric sh_cpu_metrics[] = {
 #endif
 	METRIC(cpu, mmio_exit_user),
 	METRIC(cpu, mmio_exit_kernel), METRIC(cpu, hvc_exit_stat), METRIC(cpu, wfi_exit_stat),
+	METRIC(cpu, wfe_exit_stat),
 	METRIC(cpu, timer_notifications), METRIC(cpu, irq_injections), METRIC(cpu, fiq_injections),
 	METRIC(cpu, system_events), METRIC(cpu, emulation_failures),
 	METRIC(cpu, stage1_faults), METRIC(cpu, svc_exceptions),

@@ -1,5 +1,57 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /* Linked into the guest init as read-only data for the software vCPU. */
+#if SH_NATIVE && defined(SH_DEVICE)
+#include <asm/unistd.h>
+.arch armv8-a+simd
+.pushsection .text.sh_checked_run,"ax",%progbits
+.balign 4
+.global sh_checked_run
+.type sh_checked_run, %function
+/* x0: fd, x1: ioctl, x2: output mask. No library or compiler FP temporaries
+ * between arming the host state and reading it back on syscall return. */
+sh_checked_run:
+	mov x16, x2
+	mov x2, xzr
+	mrs x9, tpidr_el0
+	mrs x10, fpcr
+	mrs x11, fpsr
+	mov x12, #0x400000 /* FPCR rounding mode, bit 22 */
+	msr fpcr, x12
+	mov x13, #0x10     /* FPSR inexact flag */
+	msr fpsr, x13
+	movi v31.16b, #0x5a
+	mov x8, #__NR_ioctl
+	svc #0
+	mrs x3, tpidr_el0
+	cmp x3, x9
+	cset w4, ne
+	mrs x3, fpcr
+	cmp x3, x12
+	cset w5, ne
+	orr w4, w4, w5, lsl #1
+	mrs x3, fpsr
+	cmp x3, x13
+	cset w5, ne
+	orr w4, w4, w5, lsl #2
+	mov x14, #0x5a5a
+	movk x14, #0x5a5a, lsl #16
+	movk x14, #0x5a5a, lsl #32
+	movk x14, #0x5a5a, lsl #48
+	umov x3, v31.d[0]
+	cmp x3, x14
+	cset w5, ne
+	orr w4, w4, w5, lsl #3
+	umov x3, v31.d[1]
+	cmp x3, x14
+	cset w5, ne
+	orr w4, w4, w5, lsl #4
+	msr fpcr, x10
+	msr fpsr, x11
+	str w4, [x16]
+	ret
+.size sh_checked_run, . - sh_checked_run
+.popsection
+#endif
 .section .rodata.payload,"a",%progbits
 .balign 4
 .global payload
@@ -309,6 +361,30 @@ loop_blr\n:
 	b.ne 1b
 	b .Lloop_done
 .endr
+/* Equal counts, fixed operands and identical loop tails. The harness
+ * patches the MRS operand. IC and TLBI target a data page. */
+.irp n, 0,1,18,30
+.balign 64
+.global loop_ic\n, loop_tlbi\n
+loop_ic\n:
+	ic ivau, x\n
+	subs x4, x4, #1
+	b.ne loop_ic\n
+	b .Lloop_done
+.balign 64
+loop_tlbi\n:
+	tlbi vaae1, x\n
+	subs x4, x4, #1
+	b.ne loop_tlbi\n
+	b .Lloop_done
+.endr
+.balign 64
+.global loop_cpacr
+loop_cpacr:
+	mrs x8, cpacr_el1
+	subs x4, x4, #1
+	b.ne loop_cpacr
+	mov x9, x1  /* PSCI SYSTEM_OFF clears X1-X3. Preserve the X1 sample. */
 .Lloop_done:
 	movz w0, #0x8400, lsl #16
 	add w0, w0, #8
@@ -424,6 +500,187 @@ counter_driver:
 	hvc #0
 counter_driver_end:
 
+/* The permission check must apply independently of the fetched page. */
+.arch armv8-a+simd
+.global policy_fp, policy_fp_end, policy_fp_toggle, policy_fp_toggle_end, policy_fp_probe
+policy_fp_probe:
+	movi v31.16b, #0x55
+	mrs x4, fpcr
+	msr fpsr, x4
+	ldr q1, [x4]
+policy_fp:
+	msr fpcr, x5
+	msr fpsr, x6
+.irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+	movi v\n\().16b, #(0x51 + \n)
+.endr
+	str x2, [x3]
+	mrs x7, fpcr
+	mrs x8, fpsr
+	umov x9, v0.d[0]
+	umov x10, v31.d[1]
+	str x2, [x3]
+policy_fp_end:
+policy_fp_toggle:
+	msr cpacr_el1, x11
+	isb
+	msr fpcr, x5
+	msr fpsr, x6
+	movi v0.16b, #0x31
+	movi v31.16b, #0x42
+	msr cpacr_el1, xzr
+	isb
+	str x2, [x3]
+	mrs x12, cpacr_el1
+	msr cpacr_el1, x11
+	isb
+	mrs x7, fpcr
+	mrs x8, fpsr
+	umov x9, v0.d[0]
+	umov x10, v31.d[1]
+	str x2, [x3]
+policy_fp_toggle_end:
+
+.global policy_sys, policy_sys_end, policy_user, policy_user_end
+policy_sys:
+	mrs x4, CurrentEL
+	mrs x5, SPSel
+	mov x6, sp
+	msr SPSel, #0
+	mrs x7, SPSel
+	mov x8, sp
+	add sp, sp, #16
+	msr SPSel, x5
+	mov x9, sp
+	mrs x10, sp_el0
+	msr SPSel, xzr
+	mov x11, sp
+	msr SPSel, #1
+	mrs x12, SPSel
+	mrs x13, aidr_el1
+	msr afsr0_el1, x14
+	msr afsr1_el1, x15
+	msr amair_el1, x16
+	mrs x17, afsr0_el1
+	mrs x18, afsr1_el1
+	mrs x19, amair_el1
+	str x2, [x3]
+policy_sys_end:
+policy_user:
+	mrs x4, daif
+	msr daif, xzr
+	mrs x5, daif
+	msr daifset, #6
+	mrs x6, daif
+	msr daifclr, #2
+	mrs x7, daif
+	str x2, [x3]
+policy_user_end:
+
+/* The live AT probe returns all four PAR values and then sleeps. */
+.global policy_at, policy_at_end
+policy_at:
+	at s1e1r, x1
+	isb
+	mrs x4, par_el1
+	at s1e1w, x1
+	isb
+	mrs x5, par_el1
+	at s1e0r, x1
+	isb
+	mrs x6, par_el1
+	at s1e0w, x1
+	isb
+	mrs x7, par_el1
+	dc isw, xzr
+	dc csw, x8
+	dc cisw, x9
+	dsb sy
+	wfi
+policy_at_end:
+
+/* Permission/translation retry probes. X9 points to the guest's leaf
+ * descriptor, X10 is its repaired value, X11 is the TLBI operand, X12
+ * is a log, and X13 is a readable alias of the backing data word. */
+.global retry_load, retry_load_end, retry_store, retry_store_end
+.global retry_warm_store, retry_warm_fault, retry_warm_store_end
+.global retry_abort_vector, retry_abort_vector_end
+retry_load:
+	ldr x4, [x1, #8]!
+	add x6, x6, #1
+	wfi
+retry_load_end:
+retry_store:
+	str x4, [x1, #8]!
+	add x6, x6, #1
+	wfi
+retry_store_end:
+retry_warm_store:
+	ldr x5, [x1, #8]
+retry_warm_fault:
+	str x4, [x1, #8]!
+	add x6, x6, #1
+	wfi
+retry_warm_store_end:
+retry_abort_vector:
+	ldr x14, [x12]
+	cbnz x14, 1f           /* A second fault must not overwrite the log. */
+	mov x14, #1
+	str x14, [x12]
+	mrs x14, esr_el1
+	mrs x15, far_el1
+	stp x14, x15, [x12, #8]
+	mrs x14, elr_el1
+	mrs x15, spsr_el1
+	stp x14, x15, [x12, #24]
+	stp x1, x4, [x12, #40]
+	ldr x14, [x9]
+	ldr x15, [x13]
+	stp x14, x15, [x12, #56]
+	str x10, [x9]
+	dsb ishst
+	tlbi vaae1is, x11
+	dsb ish
+	isb
+	eret                    /* Keep the saved ELR; retry the original word. */
+1:
+	wfi
+	b 1b
+retry_abort_vector_end:
+
+/* Break-before-make an AttrIndx change without switching the guest VA or
+ * IPA. X1 is the target, X9 points to its PTE, X10 is the replacement,
+ * and X11 is the target's TLBI operand. */
+.global memtype_bbm, memtype_bbm_access, memtype_bbm_end
+memtype_bbm:
+	ldr x5, [x1]
+	str xzr, [x9]
+	dsb ishst
+	tlbi vaae1is, x11
+	dsb ish
+	isb
+	str x10, [x9]
+	dsb ishst
+	isb
+memtype_bbm_access:
+	ldur x6, [x1, #2]
+	wfi
+memtype_bbm_end:
+
+.global policy_ldtr, policy_ldtr_end
+policy_ldtr:
+	ldtrb w4, [x4]
+	ldtrsb w5, [x5]
+	ldtrh w6, [x6]
+	ldtrsh w7, [x7]
+	ldtr w8, [x8]
+	ldtr x9, [x9]
+	ldtrsb x10, [x10]
+	ldtrsh x11, [x11]
+	ldtrsw x12, [x12]
+	str x2, [x3]
+policy_ldtr_end:
+
 /* Arm either timer in guest time, then poll until the VMM sees its line. */
 .global deadline_driver, deadline_driver_end, deadline_poll
 deadline_driver:
@@ -518,5 +775,17 @@ mask_resume:
 	add w0, w0, #8
 	hvc #0
 mask_driver_end:
+
+.global el0_daif_driver, el0_daif_driver_end
+el0_daif_driver:
+	mrs x4, daif
+	msr daifset, #2
+	mrs x5, daif
+	msr daif, x2
+	mrs x6, daif
+	msr daifclr, #2
+	mrs x7, daif
+	str x7, [x3]
+el0_daif_driver_end:
 #endif
 .section .note.GNU-stack,"",%progbits

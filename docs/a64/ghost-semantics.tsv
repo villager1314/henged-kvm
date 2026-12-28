@@ -1,0 +1,11 @@
+id	event	scope	authority	observable	implementation	evidence	next_check
+VM-01	logical-read	64-bit descriptor incl invalid	guest raw bytes	full and partial reads	sh_shadow_read_desc	prototype-only	external snapshot vs guest bytes
+VM-02	atomic-write	aligned Normal RAM	guest value at commit	old value,status,adjacent bytes	sh_table_retry	partial	compare failed CAS and unmodified bytes
+VM-03	walk-AF	HA=HD=0,ordinary access	path plus leaf	fault class,level,AF unchanged	sh_walk_tables	source-review	AF=0 with denied access
+VM-04	invalidate	4K granule L1/L2 block	original mapping span and context	post-sync translation	memory.c+shadow.c	partial	block-to-table and table-to-block
+VM-05	retirement	multiple roots and parents	guest topology and resource lifetime	old and new consumers	sh_table_active	unresolved	phase-labelled guest workload
+VM-06	export-rebind	quiesced VM	logical RAM plus resource epoch	logical bytes after restore	sh_publish_data	partial	discard caches and compare snapshot
+VM-07	accounting	fixed workload	separate event counters	faults,entries,host returns,user exits	stats.c	partial	compare like-for-like runs
+VM-08	direct-permission	EL10 Normal AF=1 no overlays	AP,APTable,PXN,UXN,WXN,EL	read/write/fetch decision	sh_access_allowed	offline-pass	cross-check authoritative PDF and native EL0 execute-only behavior
+VM-09	attribute-query	MMU on,Normal memory	AttrIndx,MAIR,SH,SCTLR	PAR_EL1 attributes	sh_par_success	source-review	equal MAIR entries then change one
+VM-10	software-bits	Linux arm64 6.1 example	guest raw bytes	logical flags even if translation identical	pgtable-prot.h	source-review	compare export before and after cache discard

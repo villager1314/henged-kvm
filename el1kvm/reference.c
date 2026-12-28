@@ -9,7 +9,7 @@ static int sh_step(const struct sh_vm *vm, struct sh_cpu *cpu,
 	unsigned int rd = insn & 31;
 	bool wide = insn >> 31;
 
-	if ((insn & 0xfc000000) == 0xd4000000)
+	if ((insn & 0xfc000000) == 0xd4000000 || sh_crc32_group(insn))
 		return sh_trap_insn(vm, cpu, run, insn);
 	if ((insn & 0x7e000000) == 0x36000000) { /* TBZ/TBNZ, signed imm14 */
 		unsigned int bit = (wide ? 32 : 0) | ((insn >> 19) & 31);
@@ -93,7 +93,8 @@ int sh_execute(const struct sh_vm *vm, struct sh_cpu *cpu, struct kvm_run *run)
 			cpu->stats.instructions++;
 		if (ret <= 0)
 			return ret;
-		if (ret == SH_ADVANCE)
+		/* The bounded reference backend has no concurrent native windows. */
+		if (ret == SH_ADVANCE || ret == SH_YIELD)
 			cpu->core.regs.pc += 4;
 	}
 	/* This reference implementation bounds work per ioctl. PC is resumable. */

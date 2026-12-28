@@ -7,12 +7,16 @@
 #include <linux/mm.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
+#include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 #include <asm/cacheflush.h>
 #include <asm/pgtable-hwdef.h>
 #include <asm/pgtable-prot.h>
 #include "el1.h"
 #include "gki.h"
+#ifdef SH_GHOST_LEAF
+#include "execute.h"
+#endif
 
 #define SH_ALLOC (GFP_KERNEL_ACCOUNT | __GFP_ZERO)
 #define SH_ADDR  0x0000fffffffff000ULL
@@ -28,6 +32,13 @@ struct sh_frame {
 	struct hlist_head aliases;
 	struct hlist_node executable;
 	bool dirty, lower, native_zva;
+#ifdef SH_GHOST_LEAF
+	bool table_seen, dormant;
+	u64 table_epoch, l3_parent; /* observed descriptor IPA only, no retained pointer */
+#endif
+#ifdef SH_GHOST_AUDIT
+	u64 gpt_epoch, gpt_gfn; /* ~0ULL if distinct pinned GFNs share this page */
+#endif
 };
 
 /* Only executable copies and writable aliases need reverse mappings.
@@ -124,6 +135,34 @@ void sh_el1_snapshot(struct sh_el1 *e, struct sh_vm_stats *out)
 	raw_spin_unlock_irqrestore(&e->window_lock, flags);
 	out->el1_pin_stale = e->pin_stale;
 	out->el1_pin_retries = e->pin_retries;
+#ifdef SH_GHOST_AUDIT
+	out->el1_gpt_verified = e->gpt_verified;
+	out->el1_gpt_alias = e->gpt_alias;
+	out->el1_gpt_mismatch = e->gpt_mismatch;
+	out->el1_gpt_epochs = e->gpt_epoch - 1;
+	out->el1_gpt_stale = e->gpt_stale;
+#ifdef SH_GHOST_LEAF
+	out->el1_gpt_published = e->gpt_published;
+	out->el1_gpt_retries = e->gpt_retries;
+	out->el1_gpt_tables = e->gpt_tables;
+	out->el1_gpt_desc_reads = e->gpt_desc_reads;
+	out->el1_gpt_table_aliases = e->gpt_table_aliases;
+	out->el1_gpt_dormant = e->gpt_dormant;
+	out->el1_gpt_rearmed = e->gpt_rearmed;
+	out->el1_gpt_dormant_writes = e->gpt_dormant_writes;
+	out->el1_gpt_reprotected = e->gpt_reprotected;
+	out->el1_gpt_str = e->gpt_str;
+	out->el1_gpt_native = e->gpt_native;
+	out->el1_gpt_stlr = e->gpt_stlr;
+	out->el1_gpt_stlr_small = e->gpt_stlr_small;
+	out->el1_gpt_cas32 = e->gpt_cas32;
+	out->el1_gpt_sub32 = e->gpt_sub32;
+	out->el1_gpt_swap = e->gpt_swap;
+	out->el1_gpt_cas = e->gpt_cas;
+	out->el1_gpt_failed = e->gpt_failed;
+	out->el1_gpt_zva = e->gpt_zva;
+#endif
+#endif
 	out->el1_pinned_pages = e->pins;
 	out->el1_ghost_pages = 2 * e->clones;
 	out->el1_pt_pages = 0;
@@ -224,6 +263,20 @@ static u64 *sh_leaf(struct sh_view *v, u64 va)
 	return table + ((va >> 12) & 511);
 }
 
+/* A single guest block can supply many disjoint shadow PTEs. The guest
+ * descriptor may already be zero at TLBI, so retain provenance at fill
+ * time, including walk-cache hits. Collisions only cause extra evictions.
+ * No allocation, guest pointer or ownership inference is involved. */
+static void sh_note_block(struct sh_view *v, u64 va, unsigned int level)
+{
+	if (level == 1)
+		v->l1_blocks |= BIT_ULL((va >> 30) & 63);
+	else if (level == 2)
+		v->l2_blocks[(va >> 27) & 7] |= BIT_ULL((va >> 21) & 63);
+}
+
+static void sh_clear_view(struct sh_window *w, struct sh_view *v);
+
 /* All affected views are detached. Revoke a VA regardless of its ASID and
  * intersect the empty ranges so a vector shortcut can never skip a
  * translation in an inactive view. Do not allocate a missing table. */
@@ -239,6 +292,19 @@ static unsigned int sh_unmap_view(struct sh_view *v, u64 va, unsigned int first,
 		if (!desc)
 			return end;
 		table = phys_to_virt(desc & SH_ADDR);
+	}
+	if (v->l2_blocks[(va >> 27) & 7] & BIT_ULL((va >> 21) & 63)) {
+		/* L2: all 512 slices reside in this one shadow leaf table. */
+		u64 base = (va >> PAGE_SHIFT) & ~511ULL;
+		unsigned int i;
+
+		for (i = 0; i < 512; i++) {
+			if (!table[i])
+				continue;
+			table[i] = 0;
+			sh_unbind(v, base + i);
+		}
+		return end;
 	}
 	if (table[first]) {
 		table[first] = 0;
@@ -267,9 +333,23 @@ void sh_shadow_unmap(const struct sh_vm *vm, struct sh_cpu *cpu, u64 operand, bo
 
 		if (!w || (!broadcast && id != cpu->id))
 			continue;
-		for (i = 0; i < SH_VIEWS; ++i)
-			if (w->views[i].valid)
-				end = sh_unmap_view(&w->views[i], va, first, end);
+		for (i = 0; i < SH_VIEWS; ++i) {
+			struct sh_view *v = &w->views[i];
+
+			if (!v->valid)
+				continue;
+			if (v->l1_blocks & BIT_ULL((va >> 30) & 63)) {
+				/* L1 can span 512 leaf tables. Drop this view, not the
+				 * VM: a VA invalidation cannot retire guest table pages. */
+				if (v == w->view) {
+					w->entry_hint = 0;
+					w->view = NULL;
+				}
+				sh_clear_view(w, v);
+				continue;
+			}
+			end = sh_unmap_view(v, va, first, end);
+		}
 		/* Another vCPU could fill this range during a vector shortcut. */
 		if (vm->nr_vcpus == 1) {
 			w->literals->tlbi_first = vpn;
@@ -338,6 +418,8 @@ static void sh_clear_view(struct sh_window *w, struct sh_view *v)
 	if (v->high)
 		sh_zap_level(v, v->upper, SH_VA_BITS - 9, false);
 	v->high = false;
+	v->l1_blocks = 0;
+	memset(v->l2_blocks, 0, sizeof(v->l2_blocks));
 	v->valid = false;
 #ifdef SH_TIMING
 	w->cpu->stats.el1_view_clear_ns += ktime_get_ns() - start;
@@ -347,7 +429,7 @@ static void sh_clear_view(struct sh_window *w, struct sh_view *v)
 /* Only called with this vCPU detached. A software-PAN guest switches
  * back to a common kernel view between short-lived TTBR pairs. Prefer a
  * free slot, then the least recently selected view. Counter wrap affects
- * replacement order only. The lookup key is always the complete pair. */
+ * replacement order only. The lookup key includes translation controls. */
 void sh_select_view(struct sh_window *e, const struct sh_cpu *cpu, bool lower)
 {
 	struct sh_view *v, *victim = e->views;
@@ -356,8 +438,7 @@ void sh_select_view(struct sh_window *e, const struct sh_cpu *cpu, bool lower)
 	e->entry_hint = 0;
 	for (i = 0; i < SH_VIEWS; ++i) {
 		v = &e->views[i];
-		if (v->valid && v->lower == lower && v->ttbr0 == cpu->sys.ttbr0 &&
-		    v->ttbr1 == cpu->sys.ttbr1) {
+		if (sh_view_matches(v, cpu, lower)) {
 #ifdef SH_TIMING
 			e->cpu->stats.el1_view_hits++;
 #endif
@@ -376,6 +457,9 @@ void sh_select_view(struct sh_window *e, const struct sh_cpu *cpu, bool lower)
 	sh_clear_view(e, v);
 	v->ttbr0 = cpu->sys.ttbr0;
 	v->ttbr1 = cpu->sys.ttbr1;
+	v->tcr = cpu->sys.tcr;
+	v->sctlr = cpu->sys.sctlr;
+	v->mair = cpu->sys.mair;
 	v->lower = lower;
 	v->last_used = ++e->view_clock;
 	v->valid = true;
@@ -405,7 +489,7 @@ void sh_shadow_asid(const struct sh_vm *vm, struct sh_cpu *cpu, u64 operand, boo
 			continue;
 		for (i = 0; i < SH_VIEWS; ++i) {
 			struct sh_view *v = &w->views[i];
-			u64 tag = w->cpu->sys.tcr & BIT_ULL(22) ? v->ttbr1 : v->ttbr0;
+			u64 tag = v->tcr & BIT_ULL(22) ? v->ttbr1 : v->ttbr0;
 
 			if (!v->valid || ((tag ^ operand) & GENMASK_ULL(55, 48)))
 				continue;
@@ -452,6 +536,14 @@ void sh_el1_invalidate(struct sh_el1 *e, bool release)
 	sh_el1_drain(e);
 	for (i = 0; i < SH_MAX_VCPUS; i++)
 		sh_el1_reset(e, i);
+#ifdef SH_GHOST_LEAF
+	/* Only after draining ALL windows and discarding every view and
+	 * walk cache. ASID/VA invalidations never advance this epoch. */
+	if (release)
+		e->gpt_view_epoch = 0; /* all frames are about to be discarded */
+	else if (e->gpt_view_epoch != ~0ULL)
+		e->gpt_view_epoch++;
+#endif
 	if (!release)
 		return;
 	for (i = 0; i < SH_MEMSLOTS; ++i) {
@@ -465,7 +557,18 @@ void sh_el1_invalidate(struct sh_el1 *e, bool release)
 	/* Removal has synchronized with callbacks. No stale root can be
 	 * reactivated. The physical page cache owns the pins. */
 	WRITE_ONCE(e->stale, false);
+#ifdef SH_GHOST_AUDIT
+	/* Only real pin-set retirement changes the backing generation. A
+	 * guest TLBI or a view-only reset does not release any pins. */
+	if (e->pins && !++e->gpt_epoch) {
+		e->sample_epoch = 0;
+		e->gpt_epoch = 1;
+	}
+#endif
 	xa_destroy(&e->frames);
+#ifndef SH_GHOST_LEAF
+	xa_destroy(&e->table_pages);
+#endif
 	xa_for_each(&e->backing, idx, f) {
 		xa_erase(&e->backing, idx);
 		sh_drop_clone(e, f);
@@ -519,8 +622,14 @@ struct sh_el1 *sh_el1_alloc(struct mutex *lock)
 	e = kzalloc(sizeof(*e), GFP_KERNEL_ACCOUNT);
 	if (!e)
 		return ERR_PTR(-ENOMEM);
+#ifdef SH_GHOST_AUDIT
+	e->gpt_epoch = 1;
+#endif
 	xa_init(&e->frames);
 	xa_init(&e->backing);
+#ifndef SH_GHOST_LEAF
+	xa_init(&e->table_pages);
+#endif
 	INIT_HLIST_HEAD(&e->executable);
 	raw_spin_lock_init(&e->window_lock);
 	init_waitqueue_head(&e->idle);
@@ -580,14 +689,22 @@ static bool sh_revoke(struct mmu_interval_notifier *mn,
 	unsigned long base = mn->interval_tree.start;
 	unsigned long first = max(base, range->start), last = min(mn->interval_tree.last, range->end - 1);
 	unsigned long index = w->gfn + ((first - base) >> PAGE_SHIFT);
+#ifndef SH_GHOST_LEAF
+	unsigned long table_index = index;
+#endif
 	unsigned long end = w->gfn + ((last - base) >> PAGE_SHIFT);
 	unsigned long flags;
-	bool busy = false;
+	bool busy = false, hit;
 
 	raw_spin_lock_irqsave(&e->window_lock, flags);
 	mmu_interval_set_seq(mn, seq);
 	e->notifier_calls++;
-	if (xa_find(&e->frames, &index, end, XA_PRESENT)) {
+	hit = xa_find(&e->frames, &index, end, XA_PRESENT) != NULL;
+#ifndef SH_GHOST_LEAF
+	/* The baseline can walk an unpinned descriptor page. */
+	hit = hit || xa_find(&e->table_pages, &table_index, end, XA_PRESENT);
+#endif
+	if (hit) {
 		/* Hits may coalesce. Classify the first cause only, even if
 		 * a pin collision already requested a reset in this epoch. */
 		e->notifier_hits++;
@@ -614,6 +731,137 @@ static const struct mmu_interval_notifier_ops sh_watch_ops = {
 	.invalidate = sh_revoke,
 };
 
+static int sh_watch_slot(const struct sh_vm *vm, unsigned int slot)
+{
+	const struct kvm_userspace_memory_region *mem = &vm->slots[slot];
+	struct sh_watch *w = &vm->el1->watch[slot];
+	int ret;
+
+	if (w->el1)
+		return 0;
+	w->el1 = vm->el1;
+	w->gfn = mem->guest_phys_addr >> PAGE_SHIFT;
+	ret = sh_mmu_interval_notifier_insert(&w->interval, current->mm, mem->userspace_addr,
+					      mem->memory_size, &sh_watch_ops);
+	if (ret)
+		w->el1 = NULL;
+	return ret;
+}
+
+#ifdef SH_GHOST_LEAF
+static struct sh_frame *sh_pin(const struct sh_vm *vm, unsigned int slot, u64 ipa);
+
+/* Bind by pinned backing, not by GFN or userspace VA. A descriptor-only
+ * alias can name a page that a peer already has mapped writable. */
+static void sh_table_seen(struct sh_el1 *e, struct sh_frame *f, u64 parent)
+{
+	f->table_epoch = e->gpt_view_epoch;
+	if (f->table_seen) {
+		/* Multiple observed parents or use at another level disqualify
+		 * this backing for the rest of the pin lifetime. */
+		if (f->l3_parent != parent)
+			f->l3_parent = ~0ULL;
+		if (!f->dormant)
+			return;
+		f->dormant = false;
+		e->gpt_rearmed++;
+	} else {
+		f->table_seen = true;
+		f->l3_parent = parent;
+		e->gpt_tables++;
+		if (f->gpt_gfn == ~0ULL)
+			e->gpt_table_aliases++;
+	}
+	if (!f->clone && !hlist_empty(&f->aliases)) {
+		sh_revoke_aliases(e, f);
+		e->gpt_reprotected++;
+	}
+}
+
+/* Lazy demotion is safe only for the current logical-RAM representation:
+ * no derived translations survive a global reset, and a new walk revokes
+ * every writable alias before consuming a descriptor. The zero parent is
+ * an extra conservative filter, NOT a proof of guest ownership or a grant
+ * to free, convert or transfer this page. Never inspect a guest pointer. */
+static bool sh_table_active(struct sh_el1 *e, struct sh_frame *f)
+{
+	u64 addr = f->l3_parent;
+	struct sh_frame *parent;
+	unsigned long flags;
+	bool detached;
+
+	if (!f->table_seen || f->dormant)
+		return false;
+	if (f->table_epoch == e->gpt_view_epoch || addr == ~0ULL || f->gpt_gfn == ~0ULL)
+		return true;
+	parent = xa_load(&e->frames, addr >> PAGE_SHIFT);
+	if (!parent || parent == f || parent->gpt_gfn != addr >> PAGE_SHIFT ||
+	    parent->gpt_epoch != e->gpt_epoch || !parent->table_seen)
+		return true;
+	raw_spin_lock_irqsave(&e->window_lock, flags);
+	detached = !e->stale && !READ_ONCE(((u64 *)page_address(parent->ram))[offset_in_page(addr) / 8]);
+	raw_spin_unlock_irqrestore(&e->window_lock, flags);
+	if (!detached)
+		return true;
+	f->dormant = true;
+	e->gpt_dormant++;
+	return false;
+}
+#endif
+
+int sh_shadow_read_desc(const struct sh_vm *vm, unsigned int slot, u64 ipa, u64 *desc,
+			u64 l3_parent)
+{
+#ifdef SH_GHOST_LEAF
+	struct sh_el1 *e = vm->el1;
+	struct sh_frame *f;
+	unsigned long flags;
+
+	/* sh_walk_tables has authorized this 8-byte access. Never follow a
+	 * guest address as a host pointer. Use the same lifetime, reverse
+	 * index and notifier sequence check as native RAM. No second copy. */
+	if (unlikely(!IS_ALIGNED(ipa, sizeof(*desc))))
+		return -EINVAL;
+	f = sh_pin(vm, slot, ipa);
+	if (IS_ERR(f))
+		return PTR_ERR(f);
+	sh_table_seen(e, f, l3_parent);
+	raw_spin_lock_irqsave(&e->window_lock, flags);
+	if (unlikely(e->stale)) {
+		raw_spin_unlock_irqrestore(&e->window_lock, flags);
+		return SH_TRAP;
+	}
+	*desc = READ_ONCE(((u64 *)page_address(f->ram))[offset_in_page(ipa) / sizeof(*desc)]);
+	raw_spin_unlock_irqrestore(&e->window_lock, flags);
+	e->gpt_desc_reads++;
+	return 0;
+#else
+	const struct kvm_userspace_memory_region *mem = &vm->slots[slot];
+	struct sh_el1 *e = vm->el1;
+	struct sh_watch *w = &e->watch[slot];
+	unsigned long hva = mem->userspace_addr + (ipa - mem->guest_phys_addr);
+	unsigned long flags, seq;
+	int ret = sh_watch_slot(vm, slot);
+
+	if (ret)
+		return ret;
+	/* Register before sampling the descriptor. If the HVA changes
+	 * during the copy, retry rather than consuming the incomplete walk. */
+	if (!xa_load(&e->table_pages, ipa >> PAGE_SHIFT)) {
+		ret = xa_err(xa_store(&e->table_pages, ipa >> PAGE_SHIFT, xa_mk_value(1), GFP_KERNEL_ACCOUNT));
+		if (ret)
+			return ret;
+	}
+	seq = sh_mmu_interval_read_begin(&w->interval);
+	ret = copy_from_user(desc, (void __user *)hva, sizeof(*desc)) ? -EFAULT : 0;
+	raw_spin_lock_irqsave(&e->window_lock, flags);
+	if (mmu_interval_read_retry(&w->interval, seq) || e->stale)
+		ret = SH_TRAP;
+	raw_spin_unlock_irqrestore(&e->window_lock, flags);
+	return ret;
+#endif
+}
+
 static struct sh_frame *sh_pin(const struct sh_vm *vm, unsigned int slot, u64 ipa)
 {
 	const struct kvm_userspace_memory_region *mem = &vm->slots[slot];
@@ -630,16 +878,9 @@ static struct sh_frame *sh_pin(const struct sh_vm *vm, unsigned int slot, u64 ip
 
 	if (f)
 		return f;
-	if (!w->el1) {
-		w->el1 = e;
-		w->gfn = mem->guest_phys_addr >> PAGE_SHIFT;
-		ret = sh_mmu_interval_notifier_insert(&w->interval, current->mm, mem->userspace_addr,
-						   mem->memory_size, &sh_watch_ops);
-		if (ret) {
-			w->el1 = NULL;
-			return ERR_PTR(ret);
-		}
-	}
+	ret = sh_watch_slot(vm, slot);
+	if (ret)
+		return ERR_PTR(ret);
 retry_pin:
 	seq = sh_mmu_interval_read_begin(&w->interval);
 	ret = pin_user_pages_fast(hva, 1, flags | FOLL_LONGTERM, &page);
@@ -681,6 +922,16 @@ retry_pin:
 		xa_erase(&e->backing, pfn);
 		goto free_frame;
 	}
+#ifdef SH_GHOST_AUDIT
+	/* Record ownership only after both xarray insertions succeeded. A
+	 * second GFN is legal in KVM, but the PFN no longer has an inverse. */
+	f->gpt_epoch = e->gpt_epoch;
+#ifdef SH_GHOST_LEAF
+	if (!fresh && f->table_seen && f->gpt_gfn != ~0ULL)
+		e->gpt_table_aliases++;
+#endif
+	f->gpt_gfn = fresh ? index : ~0ULL;
+#endif
 	if (!fresh)
 		unpin_user_page(page);
 	else
@@ -784,79 +1035,12 @@ int sh_shadow_ic(const struct sh_vm *vm, struct sh_cpu *cpu, u32 insn)
 	return SH_ADVANCE;
 }
 
-/* The ARMv8-A system/exception and indirect branch groups never pass
- * through unchecked. This includes ERET, WFx, SP selection and all TLS.
- * CurrentEL deliberately executes on the CPU. Guest-readable DAIF and
- * the other virtual registers live in struct sh_cpu, not a reserved GPR.
- */
-static u32 sh_rewrite(const struct sh_frame *f, u32 w)
-{
-	/* LDTR/STTR use unprivileged permissions even at EL1. Never let
-	 * them read an execute copy using the user data permission. */
-	if (sh_unprivileged(w))
-		return SH_MARKER;
-	if ((w & 0xfc000000U) != 0xd4000000U)
-		return w;
-	/* Stores already revoke all executable aliases, and the
-	 * kernel synchronizes every new clone to PoU before installing it.
-	 * Never issue a guest DC CVAU against host caches. IC IVAU retains
-	 * its own invalidation path for code written by the VMM. */
-	if (sh_guest_hint(w) || (!f->lower && sh_dc_maint(w)))
-		return 0xd503201fU; /* NOP */
-	if (!f->lower && (w & ~31U) == 0xd50b7520U)
-		return 0xd4200000U | ((SH_IC_BASE + (w & 31)) << 5);
-	if (!f->lower && sh_tlbi_va(w))
-		return 0xd4200000U | ((SH_TLBI_BASE + (w & 31)) << 5);
-	/* Keep the EL0 CNTKCTL check and all physical reads in timer.c. */
-	if (!f->lower && (w & ~31U) == 0xd53be040U)
-		return 0xd4200000U | ((SH_CNTVCT_READ + (w & 31)) << 5);
-	/* At EL1 DCZID is constant. EL0 reads must derive the current DZP
-	 * from the virtual SCTLR.DZE in sh_sysreg(). */
-	if (!f->lower && (w & ~31U) == 0xd53b00e0U)
-		return 0xd2800000U | (SH_DCZID << 5) | (w & 31);
-	/* Guest writes always exit, so these values are constant throughout
-	 * an entry. EL0 copies only use the TLS field, refreshed at entry. */
-	if (!f->lower && (w & ~31U) == 0xd5381000U)
-		return 0xd4200000U | ((SH_SCTLR_READ + (w & 31)) << 5);
-	if ((w & ~31U) == (f->lower ? 0xd53bd040U : 0xd538d080U))
-		return 0xd4200000U | ((SH_TLS_READ + (w & 31)) << 5);
-	if (!f->lower && (w & ~31U) == 0xd5384100U)
-		return 0xd4200000U | ((SH_SP_READ + (w & 31)) << 5);
-	/* DAIF is always virtual. EL0 must go through the privilege check.
-	 * A guest BRK with one of these immediates still becomes SH_MARKER. */
-	if (!f->lower && (w & 0xffdfffe0U) == 0xd51b4220U) {
-		u32 base = (w & BIT(21)) ? SH_DAIF_READ : SH_DAIF_WRITE;
-
-		return 0xd4200000U | ((base + (w & 31)) << 5);
-	}
-	if (!f->lower && (w & 0xfffff0dfU) == 0xd50340dfU) {
-		u32 imm = ((w >> 8) & 15) | ((w & 32) >> 1);
-
-		return 0xd4200000U | ((SH_DAIF_IMM + imm) << 5);
-	}
-	/* DC ZVA obeys the private root's normal write permissions. EL0 still
-	 * requires the virtual SCTLR.DZE check, even on a matching CPU. */
-	if (!f->lower && f->native_zva && (w & ~31U) == 0xd50b7420U)
-		return w;
-	/* A private BRK carries the source GPR and link bit. Every guest
-	 * BRK, including matching immediates, becomes SH_MARKER instead. */
-	if ((w & 0xfffffc1fU) == 0xd65f0000U || (w & 0xffdffc1fU) == 0xd61f0000U) {
-		u32 base = (w & (1U << 21)) ? SH_BLR_BASE : SH_BR_BASE;
-
-		return 0xd4200000U | (base << 5) | (w & (31U << 5));
-	}
-	if (w == 0xd503201f || w == 0xd503229f || w == 0xd5033fdf || (w & 0xfffff0dfU) == 0xd503309f ||
-	    (w & ~31U) == 0xd5384240 || (w & 0xffdfffe0U) == 0xd51b4200 ||
-	    (w & 0xffdfffc0U) == 0xd51b4400 || (w & 0xfffff0ffU) == 0xd503305f)
-		return w;
-	return SH_MARKER;
-}
-
+/* Keep one copy of the radix table. Slow exits classify the same immutable
+ * instruction with the same operand constraints as the page scanner. */
 static int sh_install_code(const struct sh_vm *vm, struct sh_cpu *cpu, struct sh_frame *f,
 			   u64 *pte)
 {
 	struct sh_window *w = vm->el1->windows[cpu->id];
-	unsigned int i;
 	int ret;
 
 #ifdef SH_TIMING
@@ -880,8 +1064,7 @@ static int sh_install_code(const struct sh_vm *vm, struct sh_cpu *cpu, struct sh
 		f->lower = w->view->lower;
 		f->native_zva = w->native_zva;
 		memcpy(f->original, page_address(f->ram), PAGE_SIZE);
-		for (i = 0; i < PAGE_SIZE / sizeof(u32); ++i)
-			f->clone[i] = sh_rewrite(f, f->original[i]);
+		sh_hyp_scan_words(f->clone, f->original, PAGE_SIZE / sizeof(u32), f->lower, f->native_zva);
 		caches_clean_inval_pou((unsigned long)f->clone, (unsigned long)f->clone + PAGE_SIZE);
 		cpu->stats.el1_code_pages++;
 	} else {
@@ -943,37 +1126,223 @@ bool sh_shadow_mixed(struct sh_window *w, u64 far)
 	return sh_pinned_load(cpu, insn, far, page_address(b->frame->ram));
 }
 
-/* Only MMIO and writes into a live execution copy need an instruction
- * decoder here. All ordinary memory misses map RAM and retry in hardware. */
-static int sh_data_slow(const struct sh_vm *vm, struct sh_cpu *cpu, struct kvm_run *run)
+#ifdef SH_GHOST_AUDIT
+/* Only pinned GFNs are known. A unique inverse now cannot authorize a
+ * later access. The VM mutex stabilizes both indices and frame lifetime. */
+static bool sh_leaf_matches(struct sh_el1 *e, struct sh_frame *f, u64 gfn, u64 leaf,
+			    bool write, bool lower)
 {
-	u32 insn;
-	int ret = sh_shadow_word(vm, cpu, &insn);
-
-	if (ret)
-		return ret;
-	if ((insn & ~31U) == 0xd50b7420) {
-		/* A write to an execution page, or an unsupported device. */
-		cpu->stats.el1_zva_faults++;
-		return sh_trap_insn(vm, cpu, run, insn);
-	}
-	if ((insn & 0xbf200000) == 0x0c000000)
-		return sh_struct_transfer(vm, cpu, run, insn);
-	if ((insn & 0x7e000000) == 0x28000000 || (insn & 0x3e000000) == 0x2c000000)
-		return sh_pair(vm, cpu, run, insn);
-	if ((insn & 0x3a000000) == 0x38000000 || (insn & 0x3f000000) == 0x18000000)
-		return sh_transfer(vm, cpu, run, insn);
-	return -EOPNOTSUPP;
+	return f && f->gpt_epoch == e->gpt_epoch &&
+	       f == xa_load(&e->frames, gfn) &&
+	       f == xa_load(&e->backing, (leaf & SH_ADDR) >> PAGE_SHIFT) &&
+	       (f->gpt_gfn == gfn || f->gpt_gfn == ~0ULL) &&
+	       !!(leaf & PTE_RDONLY) != write && !!(leaf & PTE_USER) == lower &&
+	       (leaf & (PTE_PXN | PTE_UXN)) == (PTE_PXN | PTE_UXN);
 }
 
-int sh_shadow_fault(const struct sh_vm *vm, struct sh_cpu *cpu, struct kvm_run *run,
+static void sh_note_leaf(struct sh_el1 *e, struct sh_frame *back, u64 gfn)
+{
+	if (back->gpt_gfn == ~0ULL) {
+		e->gpt_alias++;
+		return;
+	}
+	/* Sample the last unique data mapping across a real teardown. Do
+	 * not retain a pointer or use this sample to install a mapping. */
+	if (e->sample_epoch && e->sample_gfn == gfn && e->sample_epoch != back->gpt_epoch)
+		e->gpt_stale++;
+	e->sample_epoch = back->gpt_epoch;
+	e->sample_gfn = gfn;
+	e->gpt_verified++;
+}
+
+#ifdef SH_GHOST_LEAF
+/* Normal RAM only. Project the validated logical page through its current
+ * pin. Never install a guest descriptor or trust guest permission bits.
+ * A non-invertible backing uses the forward mapping from the original walk.
+ * Call with the view detached, VM mutex held, and binding already prepared. */
+static int sh_publish_data(struct sh_el1 *e, struct sh_frame *f, u64 ipa, u64 *pte,
+			   bool write, bool lower)
+{
+	u64 gfn = ipa >> PAGE_SHIFT, leaf;
+	unsigned long flags;
+
+	leaf = page_to_phys(f->ram) | SH_DATA | (lower ? PTE_USER : 0) |
+	       (write ? 0 : PTE_RDONLY);
+	if (unlikely(!sh_leaf_matches(e, f, gfn, leaf, write, lower)))
+		goto mismatch;
+	/* sh_bind may sleep. Serialize the final stale check and publication
+	 * against sh_revoke. A later revocation still blocks window entry. */
+	raw_spin_lock_irqsave(&e->window_lock, flags);
+	if (unlikely(e->stale)) {
+		raw_spin_unlock_irqrestore(&e->window_lock, flags);
+		e->gpt_retries++;
+		return SH_TRAP;
+	}
+	WRITE_ONCE(*pte, leaf);
+	raw_spin_unlock_irqrestore(&e->window_lock, flags);
+	if (f->gpt_gfn != ~0ULL)
+		e->gpt_published++;
+	sh_note_leaf(e, f, gfn);
+	return 0;
+mismatch:
+	e->gpt_mismatch++;
+	return -EIO;
+}
+#endif
+#endif
+
+#ifdef SH_GHOST_LEAF
+static void sh_table_dirty(const struct sh_vm *vm, struct sh_cpu *cpu, struct sh_frame *f,
+			   int slot, u64 ipa)
+{
+	sh_mark_dirty(vm, slot, ipa - vm->slots[slot].guest_phys_addr);
+	f->dirty = true;
+	sh_flush_tlb(cpu);
+}
+
+/* A fault loses the hardware reservation. Model a failed STXR followed
+ * by ONE fresh iteration of a side-effect-free retry loop. Do not infer
+ * success from an old LDXR value. A mismatched cmpxchg leaves status=1
+ * and lets the guest branch back to its own LDXR. No generic STXR, SP,
+ * flag-setting operation or cross-page code here. The W variants are
+ * acquire compare/exchange and release subtract, never plain stores. */
+static int sh_table_retry(const struct sh_vm *vm, struct sh_cpu *cpu, struct sh_frame *f,
+			  int slot, u64 va, u64 ipa, u32 insn)
+{
+	struct sh_el1 *e = vm->el1;
+	struct sh_view *v = e->windows[cpu->id]->view;
+	u64 pc = cpu->core.regs.pc;
+	unsigned int rs = (insn >> 16) & 31, rn = (insn >> 5) & 31, rt = insn & 31;
+	unsigned int old, expected = 31, back;
+	struct sh_binding *b;
+	const u32 *p;
+	unsigned long flags;
+	void *word = (u8 *)page_address(f->ram) + offset_in_page(ipa);
+	u64 want, value;
+	bool narrow = !(insn & BIT(30)), success;
+	unsigned int at = offset_in_page(pc) / sizeof(*p);
+
+	unsigned int release = sh_table_release_size(insn, va);
+
+	if (rn == 31 || sh_read_x(cpu, rn) != va)
+		return 0;
+	/* Use the precise release width, never a wider read-modify-write:
+	 * a peer may be modifying adjacent bytes independently. */
+	if (release) {
+		value = sh_read_x(cpu, rt);
+		raw_spin_lock_irqsave(&e->window_lock, flags);
+		if (unlikely(e->stale)) {
+			raw_spin_unlock_irqrestore(&e->window_lock, flags);
+			return SH_TRAP;
+		}
+		switch (release) {
+		case 1: smp_store_release((u8 *)word, (u8)value); break;
+		case 2: smp_store_release((u16 *)word, (u16)value); break;
+		case 4: smp_store_release((u32 *)word, (u32)value); break;
+		case 8: smp_store_release((u64 *)word, value); break;
+		}
+		raw_spin_unlock_irqrestore(&e->window_lock, flags);
+		sh_table_dirty(vm, cpu, f, slot, ipa);
+		if (release == 8)
+			e->gpt_stlr++;
+		else
+			e->gpt_stlr_small++;
+		return SH_ADVANCE;
+	}
+	if ((va & (narrow ? 3 : 7)) || rs == 31 || rs == rn || rs == rt || (pc & 3) ||
+	    ((insn & 0xbfe0fc00U) != 0x88007c00U && (insn & 0xffe0fc00U) != 0x8800fc00U))
+		return 0;
+	b = xa_load(&v->bindings, pc >> PAGE_SHIFT);
+	if (!b || !b->frame->original)
+		return SH_TRAP;
+	back = sh_retry_span(b->frame->original, PAGE_SIZE / sizeof(*p), at, insn);
+	if (!back)
+		return 0;
+	p = b->frame->original + at;
+	if (back == 2) {
+		/* LDXR Wt,[Xn]; SUB Wt,Wt,Wm; STLXR Ws,Wt,[Xn]; CBNZ Ws,.-12.
+		 * On retry the status and result registers have been clobbered,
+		 * so neither may supply the decrement or the address. */
+		u32 rm = (p[-1] >> 16) & 31, before, after;
+
+		if (rt == 31 || rt == rn || rm == rt || rm == rs ||
+		    p[-2] != (0x885f7c00U | (rn << 5) | rt) ||
+		    p[-1] != (0x4b000000U | (rm << 16) | (rt << 5) | rt))
+			return 0;
+		raw_spin_lock_irqsave(&e->window_lock, flags);
+		if (unlikely(e->stale)) {
+			raw_spin_unlock_irqrestore(&e->window_lock, flags);
+			return SH_TRAP;
+		}
+		before = READ_ONCE(*(u32 *)word);
+		after = before - (u32)sh_read_x(cpu, rm);
+		success = cmpxchg_release((u32 *)word, before, after) == before;
+		raw_spin_unlock_irqrestore(&e->window_lock, flags);
+		sh_write_x(cpu, rs, !success);
+		if (!success) {
+			e->gpt_failed++;
+			return SH_ADVANCE;
+		}
+		sh_write_x(cpu, rt, after);
+		sh_table_dirty(vm, cpu, f, slot, ipa);
+		e->gpt_sub32++;
+		return SH_ADVANCE;
+	}
+	p -= back;
+	old = p[0] & 31;
+	if ((narrow && back != 3) ||
+	    p[0] != ((narrow ? 0x885ffc00U : 0xc85f7c00U) | (rn << 5) | old) || old == 31 ||
+	    old == rs || old == rn || old == rt)
+		return 0;
+	if (back == 3) {
+		expected = (p[1] >> 16) & 31;
+		if (expected == rs || expected == old ||
+		    p[1] != ((narrow ? 0x4a000000U : 0xca000000U) | (expected << 16) | (old << 5) | rs) ||
+		    p[2] != ((narrow ? 0x35000060U : 0xb5000060U) | rs))
+			return 0;
+	}
+	value = sh_read_x(cpu, rt);
+	raw_spin_lock_irqsave(&e->window_lock, flags);
+	if (unlikely(e->stale)) {
+		raw_spin_unlock_irqrestore(&e->window_lock, flags);
+		return SH_TRAP;
+	}
+	if (narrow) {
+		want = (u32)sh_read_x(cpu, expected);
+		success = cmpxchg_acquire((u32 *)word, (u32)want, (u32)value) == want;
+	} else {
+		want = back == 1 ? READ_ONCE(*(u64 *)word) : sh_read_x(cpu, expected);
+		success = cmpxchg_relaxed((u64 *)word, want, value) == want;
+	}
+	raw_spin_unlock_irqrestore(&e->window_lock, flags);
+	sh_write_x(cpu, rs, !success);
+	if (!success) {
+		e->gpt_failed++;
+		return SH_ADVANCE;
+	}
+	sh_write_x(cpu, old, want);
+	sh_table_dirty(vm, cpu, f, slot, ipa);
+	if (narrow)
+		e->gpt_cas32++;
+	else if (back == 1)
+		e->gpt_swap++;
+	else
+		e->gpt_cas++;
+	return SH_ADVANCE;
+}
+#endif
+
+int sh_shadow_fault(const struct sh_vm *vm, struct sh_cpu *cpu,
 		    enum sh_access access, u64 va)
 {
 	struct sh_el1 *e = vm->el1;
 	struct sh_window *w = e->windows[cpu->id];
 	struct sh_frame *f;
-	u64 ipa, *pte, flags = SH_DATA;
-	bool write = access == SH_STORE;
+	u64 ipa, *pte;
+#ifndef SH_GHOST_LEAF
+	u64 flags = SH_DATA;
+#endif
+	bool write = access == SH_STORE, device = false;
 	int slot, ret;
 
 #ifdef SH_TIMING
@@ -983,7 +1352,7 @@ int sh_shadow_fault(const struct sh_vm *vm, struct sh_cpu *cpu, struct kvm_run *
 		cpu->stats.el1_fetch_faults++;
 	else
 		cpu->stats.el1_data_faults++;
-	ret = sh_resolve(vm, cpu, access, va, &ipa);
+	ret = sh_resolve_device(vm, cpu, access, va, &ipa, access == SH_FETCH ? NULL : &device);
 #ifdef SH_TIMING
 	cpu->stats.el1_walk_ns += ktime_get_ns() - start;
 	if (access == SH_FETCH) {
@@ -998,12 +1367,16 @@ int sh_shadow_fault(const struct sh_vm *vm, struct sh_cpu *cpu, struct kvm_run *
 	if (!sh_guest_va(va)) {
 		if (access != SH_FETCH && (cpu->sys.sctlr & 1) &&
 		    sh_guest_va(sign_extend64(va, 55)))
-			return sh_data_slow(vm, cpu, run);
+			return SH_SHADOW_DECODE;
 		return -ERANGE;
 	}
+	/* A Normal shadow PTE would let later Device loads bypass alignment
+	 * checks. Do not create a physical Device alias of cached host RAM. */
+	if (device)
+		return SH_SHADOW_DECODE;
 	slot = sh_slot(vm, ipa & PAGE_MASK, PAGE_SIZE, write);
 	if (slot == -ENOENT && access != SH_FETCH)
-		return sh_data_slow(vm, cpu, run);
+		return SH_SHADOW_DECODE;
 	if (slot == -ENOENT)
 		return (cpu->sys.sctlr & 1) ? sh_memory_abort(cpu, SH_FETCH, va, va, 0x10) : -ENOEXEC;
 	if (slot < 0)
@@ -1013,6 +1386,11 @@ int sh_shadow_fault(const struct sh_vm *vm, struct sh_cpu *cpu, struct kvm_run *
 		return PTR_ERR(f);
 	if (unlikely(READ_ONCE(e->stale)))
 		return SH_TRAP;
+	if (cpu->sys.sctlr & 1) {
+		const struct sh_translation *entry = sh_walk_entry(cpu, access, va);
+
+		sh_note_block(w->view, va, (entry->page_attr >> SH_WALK_LEVEL_SHIFT) & 3);
+	}
 	pte = sh_leaf(w->view, va);
 	if (!pte)
 		return -ENOMEM;
@@ -1032,27 +1410,76 @@ int sh_shadow_fault(const struct sh_vm *vm, struct sh_cpu *cpu, struct kvm_run *
 			if (b && b->frame == f)
 				b->readable = true;
 			cpu->stats.el1_mixed_reads++;
-			return sh_data_slow(vm, cpu, run);
+			return SH_SHADOW_DECODE;
 		}
 	}
 	if (write && f->clone) {
 		/* The instruction can be on the very page it is changing. Fetch
 		 * its original word before the store removes all aliases. */
-		return sh_data_slow(vm, cpu, run);
+		return SH_SHADOW_DECODE;
 	}
-	if (w->view->lower)
-		flags |= PTE_USER;
+#ifdef SH_GHOST_LEAF
+	/* The guest page remains logical RAM. For supported integer stores
+	 * and pairs, use the existing checked transfer path and
+	 * do not grant write access to the whole table. Other instructions
+	 * still require native semantics (notably exclusive sequences). Once
+	 * a native write binding exists, subsequent stores may not fault. */
+	if (write && sh_table_active(e, f)) {
+		u32 insn;
+
+		ret = sh_shadow_word(vm, cpu, &insn);
+		if (ret)
+			return ret;
+		if ((insn & ~31U) == 0xd50b7420U) {
+			e->gpt_zva++;
+			return SH_SHADOW_DECODE;
+		}
+		ret = sh_table_retry(vm, cpu, f, slot, va, ipa, insn);
+		if (ret)
+			return ret;
+		if (sh_table_store_supported(cpu, insn, va)) {
+			e->gpt_str++;
+			return SH_SHADOW_DECODE;
+		}
+	}
+#endif
 	if (!write) {
 		sh_unbind(w->view, va >> PAGE_SHIFT);
-		flags |= PTE_RDONLY;
 	} else {
 		ret = sh_bind(e, w->view, f, va, pte);
 		if (ret)
 			return ret;
+	}
+#ifdef SH_GHOST_LEAF
+	ret = sh_publish_data(e, f, ipa, pte, write, w->view->lower);
+	if (ret) {
+		if (write)
+			sh_unbind(w->view, va >> PAGE_SHIFT);
+		return ret;
+	}
+	if (write && f->dormant)
+		e->gpt_dormant_writes++;
+	else if (write && f->table_seen)
+		e->gpt_native++;
+#else
+	if (w->view->lower)
+		flags |= PTE_USER;
+	if (!write)
+		flags |= PTE_RDONLY;
+	*pte = page_to_phys(f->ram) | flags;
+#ifdef SH_GHOST_AUDIT
+	if (sh_leaf_matches(e, f, ipa >> PAGE_SHIFT, READ_ONCE(*pte), write, w->view->lower))
+		sh_note_leaf(e, f, ipa >> PAGE_SHIFT);
+	else
+		e->gpt_mismatch++;
+#endif
+#endif
+	/* The root remains detached under the VM mutex until dirty accounting
+	 * is complete. Failed publication must not dirty a new page. */
+	if (write) {
 		sh_mark_dirty(vm, slot, ipa - vm->slots[slot].guest_phys_addr);
 		f->dirty = true;
 	}
-	*pte = page_to_phys(f->ram) | flags;
 	cpu->stats.el1_ram_maps++;
 #ifdef SH_TIMING
 	cpu->stats.el1_map_upper += va >= SH_UPPER_BASE;

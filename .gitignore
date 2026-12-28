@@ -25,6 +25,7 @@ modules.order
 __pycache__/
 *.pyc
 /el1kvm/.efi-build/
+/el1kvm/.hengelab/
 /el1kvm/.ubuntu-*/
 /el1kvm/.distro-*/
 /experiments/sparse-henge/proto

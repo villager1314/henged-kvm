@@ -29,11 +29,13 @@
 
 ### 一次跨核通知
 
+**待核实：重复 INIT 与 CPU IRQ 电平。** 在用户态 irqchip 模式下，纯影子模块 `10c3145f` 的 `KVM_IRQ_LINE(高)` 在成功的 `KVM_ARM_VCPU_INIT` 后仍保留，未重送即触发 40/40 次。Android 6.1 普通 KVM 的 `vcpu_reset_hcr()` 源码预期清除 VI/VF 位。先区分设备源电平与已投递的 CPU 线状态，再核对硬件 KVM 和 QEMU 复位顺序；不以整机复位推断单核 INIT。[实测与对照条件](docs/a64/VTEE-SHADOW-STATE.zh-CN.md)
+
 [CPU 电平注入](el1kvm/uapi.c)已从 [VM 互斥锁](el1kvm/main.c)中拆出。睡眠中的目标使用原子唤醒序号与等待队列。正在运行的目标通过 [退出请求](el1kvm/shadow.c)和 `kick_process()` 得到通知。[入口循环](el1kvm/el1.c)核对中断快照和在途请求，仍保留 2 毫秒的物理时间片。
 
 原生 KVM 的 CPU 中断路径（`arch/arm64/kvm/arm.c`）在电平变化时设置请求并调用 `kvm_vcpu_kick()`（`virt/kvm/kvm_main.c`）。它能唤醒睡眠者，也能通知正在另一颗物理核上运行的 vCPU 尽快回来处理请求。当前模块仍使用用户态 GICv2。
 
-[现有定时器](el1kvm/timer.c)已区分虚拟和物理比较值。WFI 根据最近的有效期限等待，每轮最长 10 毫秒。运行中的 vCPU 按有效比较值和时间片终点中较早的时间设置绑核定时器，退出时复查电平，[报告给 QEMU](el1kvm/run.c)后再经过用户态 GIC。另一个区别是 WFE 和 SEV 当前按 HINT 完成。原生 KVM 在截获 WFE 时（`arch/arm64/kvm/handle_exit.c`）可以向调度器提示有 vCPU 正在自旋。
+[现有定时器](el1kvm/timer.c)已区分虚拟和物理比较值。WFI 根据最近的有效期限等待，每轮最长 10 毫秒。运行中的 vCPU 按有效比较值和时间片终点中较早的时间设置绑核定时器，退出时复查电平，[报告给 QEMU](el1kvm/run.c)后再经过用户态 GIC。`SEV/SEVL` 分别设置 VM 内已初始化核或本核的事件，`WFE` 优先消费事件，否则按权限陷入或让出执行。源码已补客体 `ERET` 的本地事件；在用旧模块 `10c3145f` 不含此修正。[架构对照及手机复测](docs/a64/VTEE-EVENTS.zh-CN.md)。原生 KVM 在截获 WFE 时（`arch/arm64/kvm/handle_exit.c`）可以向调度器提示有 vCPU 正在自旋，具体调度策略仍有差异。
 
 ### 一次缺页
 
@@ -61,24 +63,27 @@
 原生 KVM 借助 EL2 和 Stage-2 保留 Guest 自己的一级翻译。对照实现（`arch/arm64/kvm/mmu.c`）能按范围撤销、写保护，并在满足条件时使用大块映射。Sparse-Henge 由软件遍历 Guest 页表，再建立 4 KiB 影子映射。[进出窗口](el1kvm/entry.S)还涉及根页表切换和本地 TLB 失效。普通分支返回和间接跳转也有本项目特有的向量检查开销。
 
 - **常驻内存**随工作集增长。触及的 RAM 页按需长期固定。保留执行副本的物理页另有一页原始快照和一页执行副本，同一物理页的这些内容跨核共享。当前缺少按冷页回收的常规路径。默认版已有固定页、幽灵内存和影子页表的即时统计。还需观察长时间运行的峰值和宿主内存压力。
+- **客体内存类型**不能用宿主映射类型代替。客体把一页 RAM 映射为 Device 时，后端不为这个别名发布 Normal 数据影子 PTE，也不为同一个宿主页创建冲突的物理 Device 映射；已实现的访存走带权限、对齐检查和屏障的慢路径。Normal 别名仍走原生快路径。影子视图按 TTBR、TCR、SCTLR、MAIR 和权限级别区分，不能在 VMM 改写 MAIR 后沿用旧类型。真机覆盖标量和成对访存、同一物理页双别名、BBM/TLBI 双向改型及 `KVM_SET_ONE_REG` 更新 MAIR。Device 原子/独占、跨页混合类型和不同 Device 子类型的总线语义尚未对标。
 - **失效范围**影响内存管理成本。内存槽修改仍释放整机缓存。[脏页清除](el1kvm/dirty.c)现按实际清掉的位撤销共享物理页上的可写别名，手动模式 GET 不改映射。已有 MMU notifier 和并发重映射测试，`KVM_CAP_SYNC_MMU` 仍为 0。扩大支持前应核对 API 对后备映射变化的要求（`Documentation/virt/kvm/api.rst`）。
 - **容量与移植**受固定配置约束。当前上限为 8 个内存槽和 32 个 MMIO ioeventfd。DDK 的 KVM 内存槽总数（`include/linux/kvm_host.h`）为 `SHRT_MAX`。槽数影响内存分段、设备窗口及热插拔，与单段 RAM 大小是两回事。当前 EL1 后端要求宿主 4 KiB 页、39 位 VA 和 PAN。Guest 可使用 48 位 VA，低地址空间中另有过渡页保留区。
 
 ## 四、虚拟 CPU 说自己会什么？
 
-最初的能力与寄存器快照和当前实机结果中，`-cpu host` 都使用模块的固定模型。`MIDR_EL1=0x410fd083`，`ID_AA64ISAR0_EL1=0`，`CNTFRQ_EL0=24 MHz`，寄存器列表仍包含 165 项。
+`-cpu host` 使用模块的合成模型，而非透传物理 CPU 的能力。早期快照的 `MIDR_EL1=0x410fd083`、`ID_AA64ISAR0_EL1=0`、`CNTFRQ_EL0=24 MHz`，当时枚举了 165 个寄存器。
 
 1. **页大小声明已修正。** 按照 DDK 的 ARM64 寄存器定义（`arch/arm64/tools/sysreg`），原 `ID_AA64MMFR0_EL1=0x2` 错报支持 64 KiB。[当前值](el1kvm/uapi.c)为 `0x0f000002`，与[只支持 4 KiB 的页表遍历](el1kvm/memory.c)一致。旧快照若回写固定值 2 将被拒绝，同版单核在线迁移已经通过。
 2. **未识别的系统寄存器访问已交给 Guest。** 参照原生系统寄存器处理（`arch/arm64/kvm/sys_regs.c`），[解码器](el1kvm/traps.c)将缺失描述的 MRS/MSR 转入 [Guest UNDEF](el1kvm/exceptions.c)。实机回归核对了两次异常返回及后续 MMIO。已识别但尚未支持的操作和其他后端错误仍需逐类检查，不能一律转成未定义异常。
 
-虚拟 CPU 也没有声明 LSE 原子、CRC32 等能力。Guest 的运行库可能选用保守路径。要启用一项特性，需核对允许调度到的全部物理核心、上下文状态和迁移条件。虚拟 PMUv3、硬件断点和观察点、SVE、PAuth、MTE、AArch32 等能力有各自的宿主前提。可按实际 Guest 的指令使用情况逐项评估。宿主 perf 测到 vCPU 线程周期和 Guest 能使用虚拟 PMU 是两项独立能力。
+`FEAT_CRC32` 现在由软件实现，合成 `ID_AA64ISAR0_EL1=0x10000` 由生成器与八种 CRC32/CRC32C 编码一起产出。客体 `MRS`、VMM `KVM_GET_ONE_REG` 和两套执行后端使用同一能力值；不依赖物理核是否支持 CRC 指令。旧快照的 `ISAR0=0` 不属于这个 CPU 模型，若 VMM 将该旧值写回，新模块会拒绝；同型号迁移仍以回归测试为准。
+
+虚拟 CPU 仍不声明 LSE、PMUv3、SVE、PAuth、MTE 或 AArch32。硬件断点与观察点仍有一个已知声明落差：`DFR0.DebugVer=6` 下的零计数字段表示至少一组资源，不能把计数字段清零当作隐藏功能，也不能把保留的 DebugVer 值冒充“不支持”。第 0 组断点和观察点比较器现在支持禁用状态下的配置、客体 MRS/MSR 和 `KVM_GET/SET_ONE_REG` 保存恢复。尚未实现命中：启用写入会被拒绝且保留原值，`KVM_CAP_SET_GUEST_DEBUG` 仍不开放；这不是完整的 DebugVer 6 行为。宿主 perf 能测 vCPU 线程周期也不代表 Guest 能使用虚拟 PMU。
 
 ## 五、还有哪些 KVM 基础设施？
 
 | 方向 | 当前已有 | 最有价值的后续工作 |
 |---|---|---|
 | 中断控制器 | 用户态 GICv2、定向 SGI、CPU IRQ/FIQ、两类定时器 | 内核 VGIC 的设备创建、寄存器、路由、优先级、应答与完成、状态保存。若要支持 GICv3 机器，还要有重分发器和 CPU 系统寄存器接口 |
-| VirtIO 与 PCI | MMIO、NISV、`KVM_IOEVENTFD` 可在内核通知设备后端 | 反方向完成通知还缺 `KVM_IRQFD`、resample、GSI 路由和 MSI 注入。ITS 随 GICv3 的 MSI 需求推进。用户态设备路径仍可使用 |
+| VirtIO 与 PCI | MMIO、NISV、`KVM_IOEVENTFD` 可在内核通知设备后端。成对及带写回的 MMIO 访存在真机验证了 NISV 的 VM 级显式启用、重试不退休，以及 VMM 用原始客体 VA 注入外部中止的路径。 | 反方向完成通知还缺 `KVM_IRQFD`、resample、GSI 路由和 MSI 注入。ITS 随 GICv3 的 MSI 需求推进。用户态设备路径仍可使用；不把非对齐 Normal MMIO 和跨页设备访问算作已对标。 |
 | 电源与时间 | PSCI 0.1/0.2、CPU 开关、待机、复位、整机关机 | 原生 6.1 可提供 PSCI 1.1、SMCCC 服务、TRNG、系统挂起、PTP 和有条件的 steal time。固件 TRNG 报错值得核对，TPM 依赖单独的虚拟设备 |
 | 迁移与停机 | 脏页读清、手动保护、MP 状态、寄存器、事件和统计 FD，单核在线迁移通过 | 多核暂停、迁移和恢复时核对共享时钟、每核定时器、电源状态、待处理中断和设备完成，记录停机时间与恢复后进度 |
 | 调试与进程接入 | 支持 `immediate_exit`、统计 FD，创建 VM 与 vCPU ioctl 需要 `CAP_SYS_ADMIN` | 常规非特权 VMM 不能仅靠节点权限接入。还缺 Guest 调试、通用 vCPU 属性、`KVM_SET_SIGNAL_MASK` 等，按实际 VMM 需求补齐 |

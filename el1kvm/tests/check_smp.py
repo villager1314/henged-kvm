@@ -96,6 +96,11 @@ def run_case(work, qemu, cpus, disk, timeout, highmem=False):
             require(all(0 <= r["el1_contended"] <= r["el1_relocks"] and r["el1_relocks"] and
                         r["el1_relock_ns"] >= r["el1_contended_ns"] and r["el1_relock_ns"] and
                         r["el1_wait_ns"] >= r["el1_wake_ns"] for r in stats), "invalid lock/wake timings")
+            relocks = sum(r['el1_relocks'] for r in stats)
+            contended = sum(r['el1_contended'] for r in stats)
+            blocked_ns = sum(r['el1_contended_ns'] for r in stats)
+            print(f"VM mutex: contended={contended}/{relocks} ({contended / relocks:.2%}), "
+                  f"aggregate contended relock time={blocked_ns / 1e6:.3f} ms")
         for i, row in enumerate(stats):
             print(f"CPU{i}", {k: row[k] for k in keys})
         require(all(s["el1_entries"] and not s["emulation_failures"] for s in stats), "bad EL1 stats")
@@ -142,10 +147,14 @@ def run_case(work, qemu, cpus, disk, timeout, highmem=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cpus", type=int, nargs="+", default=sorted(os.sched_getaffinity(0))[-2:])
+    parser.add_argument("--module", type=Path, default=ROOT / "el1kvm.ko",
+                        help="match the running module against this build artifact")
     parser.add_argument("--highmem", action="store_true",
                         help="use 4 GiB RAM and verify high physical addresses in the payload and optional EFI boot")
     parser.add_argument("--latency", action="store_true",
                         help="measure IRQ and timer latency using the first two physical CPUs")
+    parser.add_argument("--revoke", action="store_true",
+                        help="remove and rebind the executing slot during a masked direct branch loop")
     parser.add_argument("--profile-wfi", action="store_true",
                         help="include per-sample WFI timings with EL1KVM_TIMING=1")
     parser.add_argument("--control", action="store_true", help="also run two vCPUs on one physical CPU")
@@ -158,18 +167,22 @@ def main():
     require(args.timeout > 0 and (args.linux_disk or not args.save_uart), "invalid options")
     qemu = shutil.which("qemu-system-aarch64")
     require(qemu, "missing qemu-system-aarch64")
-    build = module_id(ROOT / "el1kvm.ko")
+    build = module_id(args.module)
     print(f"Live el1kvm build ID {build}")
     with tempfile.TemporaryDirectory(prefix="el1kvm-smp-") as tmp:
         root = Path(tmp).resolve()
-        if args.latency or args.profile_wfi:
+        if args.latency or args.profile_wfi or args.revoke:
             latency = root / "irq-latency"
             run([CLANG, "-Wall", "-Wextra", "-Werror", "-pthread", "-O2", "tests/irq_latency.c", "-o", latency])
-            profile = ["--profile"] if args.profile_wfi else []
-            subprocess.run([latency, *map(str, args.cpus[:2]), *profile], check=True, timeout=min(args.timeout, 25))
+            probe = [latency, *map(str, args.cpus[:2])]
+            if args.revoke:
+                subprocess.run([*probe, "--revoke"], check=True, timeout=min(args.timeout, 25))
+            if args.latency or args.profile_wfi:
+                profile = ["--profile"] if args.profile_wfi else []
+                subprocess.run([*probe, *profile], check=True, timeout=min(args.timeout, 25))
         memory = root / "smp-memory"
         run([CLANG, "-O2", "-pthread", "-Wall", "-Wextra", "-Werror", "tests/smp_memory.c", "-o", memory])
-        for extra in ([], ["--mixed"]):
+        for extra in ([], ["--mixed"], ["--data"], ["--slot"], ["--table"]):
             subprocess.run([memory, *map(str, args.cpus[:2]), *extra], check=True, timeout=min(args.timeout, 15))
         for name, parameters in (("smp_local", args.cpus), ("shadow_live", [args.cpus[0], 4096]),
                                  ("shadow_asid", [])):
@@ -177,6 +190,11 @@ def main():
             run([CLANG, "-O2", "-pthread", "-Wall", "-Wextra", "-Werror", f"tests/{name}.c",
                  f"tests/{name}.S", "-o", binary])
             subprocess.run([binary, *map(str, parameters)], check=True, timeout=min(args.timeout, 65))
+            if name == 'smp_local':
+                subprocess.run([binary, '--el1t', *map(str, parameters)], check=True,
+                               timeout=min(args.timeout, 65))
+                subprocess.run([binary, '--timer', *map(str, parameters)], check=True,
+                               timeout=min(args.timeout, 65))
         run_case(root, qemu, args.cpus, None, min(args.timeout, 15), highmem=args.highmem)
         if args.control:
             control = root / "control"

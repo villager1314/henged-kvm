@@ -83,13 +83,59 @@ static int sh_decode_operand(struct sh_cpu *cpu, __u32 insn, struct sh_operand *
 		next = *base + ((imm ^ 0x100) - 0x100);
 		addr = mode == 1 ? *base : next;
 	}
-	if ((addr & (size - 1)) && (cpu->sys.sctlr & 3) != 1)
-		return -EOPNOTSUPP;
 	*out = (struct sh_operand){
 		.base = base, .addr = addr, .next = next, .size = size, .rt = rt, .sign = sign,
 		.read = read, .writeback = writeback, .vector = vector,
 	};
 	return 0;
+}
+
+#ifdef SH_GHOST_LEAF
+/* Decide only whether the original slow path can execute this store.
+ * Demand a matching fault address and a single RAM page. sh_transfer
+ * checks guest alignment policy before accessing even unaligned scalars.
+ * In particular, never split exclusives or turn release stores into STR. */
+bool sh_table_store_supported(struct sh_cpu *cpu, __u32 insn, __u64 far)
+{
+	struct sh_operand op;
+	unsigned int size = 1U << (insn >> 30);
+
+	if ((insn & 0x3ec00000U) == 0x38000000U) {
+		if (sh_unprivileged(insn) || sh_decode_operand(cpu, insn, &op))
+			return false;
+		return !op.read && !op.vector && op.addr == far && (far & 4095) <= 4096 - size;
+	}
+	if ((insn & 0x7e400000U) == 0x28000000U) {
+		unsigned int mode = (insn >> 23) & 3, rn = (insn >> 5) & 31;
+		__u64 base = *sh_gpr_or_sp(cpu, rn), imm = (insn >> 15) & 127;
+
+		if ((mode & 1) && rn != 31 && (rn == (insn & 31) || rn == ((insn >> 10) & 31)))
+			return false;
+		size = (insn >> 31) ? 8 : 4;
+		if (mode != 1)
+			base += ((imm ^ 64) - 64) * size;
+		return base == far && !(far & (size - 1)) && (far & 4095) <= 4096 - 2 * size;
+	}
+	return false;
+}
+#endif
+
+static bool sh_bad_sp(const struct sh_cpu *cpu, unsigned int rn, __u64 base)
+{
+	bool el0 = (cpu->core.regs.pstate & PSR_MODE_MASK) == PSR_MODE_EL0t;
+
+	return rn == 31 && (base & 15) && (cpu->sys.sctlr & (el0 ? SH_ALIGN_SA0 : SH_ALIGN_SA));
+}
+
+static bool sh_bad_data_align(const struct sh_cpu *cpu, __u64 addr, unsigned int size)
+{
+	return (addr & (size - 1)) && (sh_guest_alignment(cpu) & SH_ALIGN_A);
+}
+
+static int sh_unaligned_data(struct sh_cpu *cpu, bool read, __u64 addr)
+{
+	return sh_memory_abort(cpu, read ? SH_LOAD : SH_STORE, addr,
+			       cpu->core.regs.pc, SH_FSC_ALIGNMENT);
 }
 
 #ifdef SH_EL1
@@ -107,7 +153,7 @@ bool sh_pinned_load(struct sh_cpu *cpu, __u32 insn, __u64 far, const __u8 *ram)
 			 ((insn >> 5) & 31) == 31 || sh_unprivileged(insn)))
 		return false;
 	if (sh_decode_operand(cpu, insn, &op) || !op.read || op.vector || op.addr != far ||
-	    op.size > sizeof(value) || op.size > 4096 - off)
+	    op.size > sizeof(value) || op.size > 4096 - off || sh_bad_data_align(cpu, far, op.size))
 		return false;
 	memcpy(&value, ram + off, op.size);
 	sh_write_x(cpu, op.rt, sh_load_value(value, op.size, op.sign));
@@ -135,10 +181,14 @@ int sh_transfer(const struct sh_vm *vm, struct sh_cpu *cpu, struct kvm_run *run,
 	base = op.base;
 	addr = op.addr;
 	next = op.next;
+	if ((insn & 0x3f000000) != 0x18000000 && sh_bad_sp(cpu, (insn >> 5) & 31, *base))
+		return sh_sp_alignment(cpu);
+	if (sh_bad_data_align(cpu, addr, size))
+		return sh_unaligned_data(cpu, read, addr);
 	if (op.vector) {
 		__uint128_t v = read ? 0 : cpu->core.fp_regs.vregs[rt];
 
-		ret = sh_access_guest(vm, cpu, read ? SH_LOAD : SH_STORE, addr, &ipa, &v, size);
+		ret = sh_access_data(vm, cpu, read ? SH_LOAD : SH_STORE, addr, &ipa, &v, size, size, false);
 		if (ret == -ENOENT)
 			return sh_nisv(vm, cpu, run, addr, ipa, read);
 		if (ret)
@@ -150,10 +200,8 @@ int sh_transfer(const struct sh_vm *vm, struct sh_cpu *cpu, struct kvm_run *run,
 		return SH_ADVANCE;
 	}
 	value = read ? 0 : sh_read_x(cpu, rt);
-	if (sh_unprivileged(insn))
-		ret = sh_access_user(vm, cpu, read ? SH_LOAD : SH_STORE, addr, &ipa, &value, size);
-	else
-		ret = sh_access_guest(vm, cpu, read ? SH_LOAD : SH_STORE, addr, &ipa, &value, size);
+	ret = sh_access_data(vm, cpu, read ? SH_LOAD : SH_STORE, addr, &ipa, &value, size, size,
+			     sh_unprivileged(insn));
 	if (!ret) {
 		if (read)
 			sh_write_x(cpu, rt, sh_load_value(value, size, sign));
@@ -185,6 +233,17 @@ int sh_transfer(const struct sh_vm *vm, struct sh_cpu *cpu, struct kvm_run *run,
 	if (!read)
 		memcpy(run->mmio.data, &value, size);
 	cpu->stats.mmio_exit_user++;
+#ifdef SH_TIMING
+	/* Address bins for the QEMU virt GICv2 layout, not device routing.
+	 * Classify the resolved IPA, never the user-writable run page. */
+	if (ipa >= 0x08010000 && ipa < 0x08012000) {
+		cpu->stats.el1_virt_gicc++;
+		cpu->stats.el1_virt_iar += read && size == 4 && ipa == 0x0801000c;
+		cpu->stats.el1_virt_eoir += !read && size == 4 && ipa == 0x08010010;
+	} else if (ipa >= 0x08000000 && ipa < 0x08001000) {
+		cpu->stats.el1_virt_gicd++;
+	}
+#endif
 	run->exit_reason = KVM_EXIT_MMIO;
 	return SH_EXIT;
 }
@@ -203,8 +262,7 @@ int sh_struct_transfer(const struct sh_vm *vm, struct sh_cpu *cpu, struct kvm_ru
 	__u8 data[64];
 	int ret;
 
-	if (!sh_simd_enabled(cpu) || (!post && rm) || (rn == 31 && (addr & 15)) ||
-	    ((addr & (elem - 1)) && (cpu->sys.sctlr & 3) != 1))
+	if (!sh_simd_enabled(cpu) || (!post && rm))
 		return -EOPNOTSUPP;
 	switch ((insn >> 12) & 15) {
 	case 7: n = 1; break;
@@ -213,11 +271,15 @@ int sh_struct_transfer(const struct sh_vm *vm, struct sh_cpu *cpu, struct kvm_ru
 	case 2: n = 4; break;
 	default: return -EOPNOTSUPP; /* LD2/3/4 are interleaved */
 	}
+	if (sh_bad_sp(cpu, rn, addr))
+		return sh_sp_alignment(cpu);
+	if (sh_bad_data_align(cpu, addr, elem))
+		return sh_unaligned_data(cpu, load, addr);
 	delta = rm == 31 ? n * width : sh_read_x(cpu, rm);
 	if (!load)
 		for (i = 0; i < n; ++i)
 			memcpy(data + i * width, &cpu->core.fp_regs.vregs[(rt + i) & 31], width);
-	ret = sh_access_guest(vm, cpu, load ? SH_LOAD : SH_STORE, addr, &ipa, data, n * width);
+	ret = sh_access_data(vm, cpu, load ? SH_LOAD : SH_STORE, addr, &ipa, data, n * width, elem, false);
 	if (ret == -ENOENT)
 		return sh_nisv(vm, cpu, run, addr, ipa, load);
 	if (ret)
@@ -252,11 +314,16 @@ int sh_pair(const struct sh_vm *vm, struct sh_cpu *cpu, struct kvm_run *run, __u
 	__u8 pair[32];
 	int ret;
 
-	if (!mode || ((addr & (size - 1)) && (cpu->sys.sctlr & 3) != 1) ||
+	/* Mode 0 is STNP/LDNP: the non-temporal hint does not change the
+	 * signed offset or require writeback. Keep reserved opc values out. */
+	if ((!mode && !vector && (insn & (1U << 30))) ||
 	    (vector && (size > 16 || !sh_simd_enabled(cpu))) || (load && rt == rt2) ||
-	    (writeback && !vector && rn != 31 && (rn == rt || rn == rt2)) ||
-	    (rn == 31 && ((*base & 15) || (writeback && (next & 15)))))
+	    (writeback && !vector && rn != 31 && (rn == rt || rn == rt2)))
 		return -EOPNOTSUPP;
+	if (sh_bad_sp(cpu, rn, *base))
+		return sh_sp_alignment(cpu);
+	if (sh_bad_data_align(cpu, addr, size))
+		return sh_unaligned_data(cpu, load, addr);
 	if (!load) {
 		__uint128_t a = vector ? cpu->core.fp_regs.vregs[rt] : sh_read_x(cpu, rt);
 		__uint128_t b = vector ? cpu->core.fp_regs.vregs[rt2] : sh_read_x(cpu, rt2);
@@ -264,7 +331,7 @@ int sh_pair(const struct sh_vm *vm, struct sh_cpu *cpu, struct kvm_run *run, __u
 		memcpy(pair, &a, size);
 		memcpy(pair + size, &b, size);
 	}
-	ret = sh_access_guest(vm, cpu, load ? SH_LOAD : SH_STORE, addr, &ipa, pair, size * 2);
+	ret = sh_access_data(vm, cpu, load ? SH_LOAD : SH_STORE, addr, &ipa, pair, size * 2, size, false);
 	if (ret == -ENOENT)
 		return sh_nisv(vm, cpu, run, addr, ipa, load);
 	if (ret)

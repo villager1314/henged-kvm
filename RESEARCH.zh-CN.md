@@ -77,7 +77,7 @@
 - 本机头、DDK 导出头和 Kbuild 的 [248 项常量及布局](el1kvm/tests/abi.c) 逐字节一致。运行页结构为 2352 字节，寄存器结构为 864 字节。ABI 表 SHA-256 为 `d9eb66db3cc46fe2b34e4dfd01e31ece34ff53d9926e7f2ea2dec0a63ed9ba65`。这些是已使用字段的对照结果，不能换算成 KVM 兼容率。
 - 离线测试额外覆盖 [131 页脏位图](el1kvm/tests/dirty.h)、[权限与向量修复](el1kvm/tests/stage1.h)、[784 组算术和 256 种 NZCV 条件](el1kvm/tests/alu.h)，并逐字核对原始程序。等待测试使用可控时钟和钩子，不能证明实际内核调度竞争下的行为。
 - Android 6.1 的 定时器枚举（`arch/arm64/kvm/guest.c`） 仅含虚拟定时器三个 ID。参考后端还提供物理定时器三个 ID，并允许设置物理计数偏移。虚拟计数和比较寄存器按 历史 UAPI 编码（`arch/arm64/include/uapi/asm/kvm.h`） 交换，Guest 按架构编码访问。
-- 无内核 VGIC、PMU、SVE、AArch32 或完整 ARM64 指令集。没有将早期原生 EL1 入口接到外部内存。保留的 [历史实现](el1kvm/legacy/main.c) 只参与独立构建，仍然使用原有的 kvm 名称。目录里的旧 `el1kvm.ko` 属于历史实验，不能用来验证当前参考代码。
+- 无内核 VGIC、PMU、SVE、AArch32 或完整 ARM64 指令集。没有将早期原生 EL1 入口接到外部内存。保留的 [历史实现](el1kvm/legacy/main.c) 已退出模块构建，仅保留源码和指令样本检查。下文旧模块摘要不代表当前构建。
 - 对照依据为本地 DDK 的 KVM API（`Documentation/virt/kvm/api.rst`）、ARM64 UAPI（`arch/arm64/include/uapi/asm/kvm.h`）、描述符定义（`arch/arm64/include/asm/pgtable-hwdef.h`）、脏位图（`virt/kvm/kvm_main.c`） 和 ARM64 MMIO（`arch/arm64/kvm/mmio.c`）。
 
 ---
@@ -146,7 +146,7 @@
 
 ### 两个汇编入口的差异
 
-[vec.S 的上下文入口](el1kvm/vec.S#L42) 描述了 `sh_enter_guest` 保存宿主上下文、装入 Guest 寄存器的流程。[异常处理和返回](el1kvm/vec.S#L104) 依赖该上下文。[实际调用点](el1kvm/legacy/main.c#L1254) 进入的是 [sh_call_asm3](el1kvm/vec.S#L217)，这是一个较短的函数调用入口，未建立上述完整上下文。
+[vec.S 的上下文入口](el1kvm/legacy/vec.S#L42) 描述了 `sh_enter_guest` 保存宿主上下文、装入 Guest 寄存器的流程。[异常处理和返回](el1kvm/legacy/vec.S#L104) 依赖该上下文。[实际调用点](el1kvm/legacy/main.c#L1254) 进入的是 [sh_call_asm3](el1kvm/legacy/vec.S#L217)，这是一个较短的函数调用入口，未建立上述完整上下文。
 
 对 `main.o` 和 `el1kvm.ko` 的调用重定位核对也显示了对 `sh_call_asm3` 的调用，未见对 `sh_enter_guest` 的调用。后者虽出现在模块符号表中，单看符号表会高估接入程度。**历史入口与异常返回所需的上下文不一致，实际运行存在内核稳定性风险。** 本次没有在设备上试载，无法断言具体运行结果。
 

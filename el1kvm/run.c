@@ -46,6 +46,19 @@ int sh_prepare_entry(const struct sh_vm *vm, struct sh_cpu *cpu, const struct kv
 		sh_take_interrupt(vm, cpu);
 	if (cpu->core.regs.pc & 3)
 		return -ENOEXEC;
+	if (cpu->core.regs.pstate & SH_PSTATE_IL) {
+		__u64 ipa;
+		__u32 word;
+		int ret;
+
+		/* Fetch faults precede illegal execution state. Check the guest
+		 * target without entering a physical window with PSTATE.IL set. */
+		ret = sh_access_guest(vm, cpu, SH_FETCH, cpu->core.regs.pc, &ipa, &word, sizeof(word));
+		if (ret < 0)
+			return ret;
+		if (!ret)
+			sh_illegal_state(cpu);
+	}
 	return 0;
 }
 

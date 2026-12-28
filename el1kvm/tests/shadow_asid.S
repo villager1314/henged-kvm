@@ -18,7 +18,7 @@ asid_start:
 	str x10, [x0]
 	cbnz x5, .Llocal_done
 	dsb ishst
-	tlbi aside1, x4               /* Only CPU0's inactive A. */
+	tlbi aside1, x4               /* KVM HCR.FB upgrades to broadcast. */
 	dsb ish
 	isb
 .Llocal_done:
@@ -59,7 +59,7 @@ asid_start:
 	str x10, [x0, #48]
 	cbnz x5, .Ldone
 	dsb ishst
-	tlbi vmalle1is
+	tlbi vmalle1                  /* Also broadcast even without the IS suffix. */
 	dsb ish
 	isb
 	str x5, [x0, #56]

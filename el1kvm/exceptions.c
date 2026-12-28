@@ -34,13 +34,48 @@ static void sh_vector(struct sh_cpu *cpu, unsigned int offset, __u64 return_pc)
 	cpu->vector_pending = true;
 }
 
-int sh_undefined(struct sh_cpu *cpu)
+/* Unretired A64 synchronous exceptions preserve the original guest PC. */
+static int sh_sync_fault(struct sh_cpu *cpu, unsigned int ec, __u32 iss)
 {
-	/* EC_UNKNOWN, 32-bit A64 instruction. The guest handler must see
-	 * the original PC and decide whether to emulate or signal. */
-	cpu->sys.esr = SH_ESR_IL;
+	cpu->sys.esr = (ec << 26) | SH_ESR_IL | iss;
 	sh_vector(cpu, 0, cpu->core.regs.pc);
 	return SH_TRAP;
+}
+
+int sh_undefined(struct sh_cpu *cpu)
+{
+	return sh_sync_fault(cpu, 0, 0);
+}
+
+int sh_illegal_state(struct sh_cpu *cpu)
+{
+	return sh_sync_fault(cpu, 0x0e, 0);
+}
+
+int sh_pc_alignment(struct sh_cpu *cpu)
+{
+	cpu->sys.far = cpu->core.regs.pc;
+	return sh_sync_fault(cpu, 0x22, 0);
+}
+
+int sh_sp_alignment(struct sh_cpu *cpu)
+{
+	return sh_sync_fault(cpu, 0x26, 0);
+}
+
+int sh_breakpoint(struct sh_cpu *cpu, __u16 comment)
+{
+	return sh_sync_fault(cpu, 0x3c, comment);
+}
+
+int sh_fp_trap(struct sh_cpu *cpu)
+{
+	return sh_sync_fault(cpu, 0x07, 0);
+}
+
+int sh_wfx_trap(struct sh_cpu *cpu, bool wfe)
+{
+	return sh_sync_fault(cpu, 0x01, wfe ? 1 : 0);
 }
 
 /* Repack the trapped system instruction into the guest SYS64 ISS.
