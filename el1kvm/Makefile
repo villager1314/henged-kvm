@@ -14,7 +14,7 @@ EL1KVM_BACKEND ?= el1
 ifeq ($(EL1KVM_BACKEND),el1)
 ccflags-y += -DSH_EL1
 ifeq ($(SH_QRD8450_510),1)
-ccflags-y += -DSH_QRD8450_510
+ccflags-y += -DSH_QRD8450_510 -std=gnu11
 endif
 # Keep the experiment opt-in on production builds. Timing builds can use
 # EL1KVM_DECODE_CACHE=0 for a like-for-like control.
