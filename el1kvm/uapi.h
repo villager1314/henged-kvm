@@ -11,6 +11,28 @@
 #include <linux/types.h>
 #include <uapi/linux/kvm.h>
 #include <uapi/linux/psci.h>
+/* Linux v6.1 include/uapi/linux/kvm.h: this module serves the stats
+ * ioctl itself, even when built against Android 12's older headers. */
+#ifndef KVM_GET_STATS_FD
+#define KVM_GET_STATS_FD _IO(KVMIO, 0xce)
+#define KVM_CAP_BINARY_STATS_FD 203
+#define KVM_STATS_TYPE_CUMULATIVE 0
+#define KVM_STATS_TYPE_INSTANT 1
+#define KVM_STATS_UNIT_NONE 0
+#define KVM_STATS_BASE_POW10 0
+struct kvm_stats_header {
+	__u32 flags, name_size, num_desc, id_offset, desc_offset, data_offset;
+};
+struct kvm_stats_desc {
+	__u32 flags;
+	__s16 exponent;
+	__u16 size;
+	__u32 offset, bucket_size;
+	char name[];
+};
+_Static_assert(sizeof(struct kvm_stats_header) == 24, "stats header ABI");
+_Static_assert(sizeof(struct kvm_stats_desc) == 16, "stats descriptor ABI");
+#endif
 #else
 #include <stdbool.h>
 #include <stddef.h>

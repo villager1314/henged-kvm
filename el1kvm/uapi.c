@@ -31,7 +31,9 @@ static long sh_extension(unsigned long cap)
 	case KVM_CAP_MP_STATE:
 	case KVM_CAP_ARM_PSCI:
 	case KVM_CAP_ARM_PSCI_0_2:
+#ifdef KVM_CAP_SYSTEM_EVENT_DATA
 	case KVM_CAP_SYSTEM_EVENT_DATA:
+#endif
 	case KVM_CAP_ARM_USER_IRQ: /* v1, virtual and physical timers, no PMU */
 	case KVM_CAP_ARM_IRQ_LINE_LAYOUT_2:
 	case KVM_CAP_DEVICE_CTRL: /* CREATE_DEVICE exists independently of device types. */

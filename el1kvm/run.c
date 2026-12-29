@@ -65,12 +65,17 @@ int sh_prepare_entry(const struct sh_vm *vm, struct sh_cpu *cpu, const struct kv
 int sh_execution_error(struct sh_cpu *cpu, struct kvm_run *run, __u32 insn)
 {
 	memset(&run->internal, 0, sizeof(run->internal));
-	run->emulation_failure.suberror = KVM_INTERNAL_ERROR_EMULATION;
+	run->internal.suberror = KVM_INTERNAL_ERROR_EMULATION;
+#ifdef KVM_INTERNAL_ERROR_EMULATION_FLAG_INSTRUCTION_BYTES
 	/* One flag word plus the two-word instruction record. */
 	run->emulation_failure.ndata = 3;
 	run->emulation_failure.flags = KVM_INTERNAL_ERROR_EMULATION_FLAG_INSTRUCTION_BYTES;
 	run->emulation_failure.insn_size = sizeof(insn);
 	memcpy(run->emulation_failure.insn_bytes, &insn, sizeof(insn));
+#else
+	/* Legacy internal error: no optional instruction record. */
+	(void)insn;
+#endif
 	cpu->stats.emulation_failures++;
 	run->exit_reason = KVM_EXIT_INTERNAL_ERROR;
 	return 0;

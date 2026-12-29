@@ -1065,7 +1065,11 @@ static int sh_install_code(const struct sh_vm *vm, struct sh_cpu *cpu, struct sh
 		f->native_zva = w->native_zva;
 		memcpy(f->original, page_address(f->ram), PAGE_SIZE);
 		sh_hyp_scan_words(f->clone, f->original, PAGE_SIZE / sizeof(u32), f->lower, f->native_zva);
+#ifdef SH_QRD8450_510
+		__flush_icache_range((unsigned long)f->clone, (unsigned long)f->clone + PAGE_SIZE);
+#else
 		caches_clean_inval_pou((unsigned long)f->clone, (unsigned long)f->clone + PAGE_SIZE);
+#endif
 		cpu->stats.el1_code_pages++;
 	} else {
 #ifdef SH_TIMING

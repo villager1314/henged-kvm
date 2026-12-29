@@ -1,0 +1,60 @@
+name: QRD8450 Android 12 offline build
+on:
+  push:
+    branches: [qrd8450-5.10]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Kbuild and check symbol versions
+        shell: bash
+        run: |
+          set -eo pipefail
+          mkdir -p report
+          # android12-5.10-20260313, as used in Dere3046/_patchHarmony
+          docker run --rm --network none -v "$PWD:/work" -w /work \
+            --entrypoint /bin/bash \
+            ghcr.io/ylarod/ddk-min@sha256:272ada1e61c525116032246df2a790d1ccec1804b7a9e0b09203c5e650dcb78e \
+            -ec '
+              export KDIR=/opt/ddk/kdir/android12-5.10
+              clang --version
+              cat "$KDIR/include/generated/utsrelease.h"
+              grep -Fx CONFIG_MODVERSIONS=y "$KDIR/.config"
+              grep -Fx CONFIG_CFI_CLANG=y "$KDIR/.config"
+              test -s "$KDIR/Module.symvers"
+              sha256sum "$KDIR/Module.symvers"
+              make -j2 SH_QRD8450_510=1 modules
+              llvm-readelf -h -p .modinfo el1kvm/el1kvm.ko
+              llvm-objcopy --dump-section __versions=report/versions.bin el1kvm/el1kvm.ko /tmp/check.ko
+              cp "$KDIR/Module.symvers" /tmp/symvers
+              cp /tmp/symvers report/ddk.symvers
+            ' 2>&1 | tee report/build.log
+          python3 - <<'PY'
+          from pathlib import Path
+          import struct
+          data = Path("report/versions.bin").read_bytes()
+          expected = {name:int(crc,16) for crc,name,*_ in map(str.split,Path("report/ddk.symvers").read_text().splitlines())}
+          records = {s.partition(b"\0")[0].decode():c for c,s in struct.iter_unpack("<Q56s",data)}
+          if not records or records.get("module_layout") != 0x7c24b32d:
+              raise SystemExit("Missing or incompatible QRD8450 module_layout")
+          for name,crc in records.items():
+              if expected.get(name) != crc:
+                  raise SystemExit(f"DDK CRC mismatch: {name}")
+          print(len(records), "DDK CRCs verified; device compatibility untested")
+          PY
+          cp el1kvm/el1kvm.ko report/
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qrd8450-offline
+          path: |
+            report/build.log
+            report/versions.bin
+            report/el1kvm.ko

@@ -704,7 +704,11 @@ int sh_execute(const struct sh_vm *vm, struct sh_cpu *cpu, struct kvm_run *run)
 	/* The physical IRQ that breaks a tight loop must reach the CPU
 	 * running this vCPU, including after a sleeping page fault. */
 	sh_migrate_disable();
+#ifdef SH_QRD8450_510
+	if (!(read_sysreg(id_aa64mmfr1_el1) & (0xfUL << ID_AA64MMFR1_PAN_SHIFT))) {
+#else
 	if (!(read_sysreg(id_aa64mmfr1_el1) & ID_AA64MMFR1_EL1_PAN_MASK)) {
+#endif
 		sh_migrate_enable();
 		return -EOPNOTSUPP;
 	}

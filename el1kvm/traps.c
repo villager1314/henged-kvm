@@ -437,7 +437,9 @@ finish:
 	}
 	memset(&run->system_event, 0, sizeof(run->system_event));
 	run->system_event.type = event;
+#ifdef KVM_CAP_SYSTEM_EVENT_DATA
 	run->system_event.ndata = 1;
+#endif
 	cpu->stats.system_events++;
 	run->exit_reason = KVM_EXIT_SYSTEM_EVENT;
 	return SH_EXIT;
