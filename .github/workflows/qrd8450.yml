@@ -18,6 +18,10 @@ jobs:
         run: |
           set -eo pipefail
           mkdir -p report
+          ack=5d61024e7d2e8ef69dfa5406dd20dc91c28b7f95
+          curl -fsSL --retry 3 "https://android.googlesource.com/kernel/common/+/$ack/scripts/mod/modpost.c?format=TEXT" |
+            base64 -d > report/modpost.c
+          echo '87d75b51ca660d7ef40d80d6d6a8b38f9a5ea5c2702537ba90469614889c4970  report/modpost.c' | sha256sum -c -
           # android12-5.10-20260313, as used in Dere3046/_patchHarmony
           docker run --rm --network none -v "$PWD:/work" -w /work \
             --entrypoint /bin/bash \
@@ -30,11 +34,17 @@ jobs:
               grep -Fx CONFIG_CFI_CLANG=y "$KDIR/.config"
               test -s "$KDIR/Module.symvers"
               sha256sum "$KDIR/Module.symvers"
+              src=/opt/ddk/src/android12-5.10
+              grep -w module_layout "$KDIR/Module.symvers"
+              ls "$KDIR/scripts/mod" "$src/scripts/mod"
+              clang -O2 -I"$KDIR/scripts/mod" -I"$src/scripts/mod" \
+                report/modpost.c "$src/scripts/mod/file2alias.c" "$src/scripts/mod/sumversion.c" \
+                -o /tmp/modpost
+              install -m755 /tmp/modpost "$KDIR/scripts/mod/modpost"
               make -j2 SH_QRD8450_510=1 modules
               llvm-readelf -h -p .modinfo el1kvm/el1kvm.ko
               llvm-objcopy --dump-section __versions=report/versions.bin el1kvm/el1kvm.ko /tmp/check.ko
-              cp "$KDIR/Module.symvers" /tmp/symvers
-              cp /tmp/symvers report/ddk.symvers
+              cp "$KDIR/Module.symvers" report/ddk.symvers
             ' 2>&1 | tee report/build.log
           python3 - <<'PY'
           from pathlib import Path
@@ -42,6 +52,7 @@ jobs:
           data = Path("report/versions.bin").read_bytes()
           expected = {name:int(crc,16) for crc,name,*_ in map(str.split,Path("report/ddk.symvers").read_text().splitlines())}
           records = {s.partition(b"\0")[0].decode():c for c,s in struct.iter_unpack("<Q56s",data)}
+          print("Version entries:", len(records), "module_layout:", hex(records.get("module_layout",0)))
           if not records or records.get("module_layout") != 0x7c24b32d:
               raise SystemExit("Missing or incompatible QRD8450 module_layout")
           for name,crc in records.items():
