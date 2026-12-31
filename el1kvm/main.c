@@ -464,12 +464,19 @@ static int __init sh_init(void)
 {
 	int ret = sh_gki_init();
 
+#ifdef SH_QRD8450_510
+	if (!ret)
+		sh_kicks_init();
+#endif
 	return ret ? ret : misc_register(&sh_kvm);
 }
 
 static void __exit sh_exit(void)
 {
 	misc_deregister(&sh_kvm);
+#ifdef SH_QRD8450_510
+	sh_kicks_sync();
+#endif
 }
 module_init(sh_init);
 module_exit(sh_exit);

@@ -7,6 +7,10 @@
 
 #ifdef SH_GKI
 int sh_gki_init(void);
+#ifdef SH_QRD8450_510
+void sh_kicks_init(void);
+void sh_kicks_sync(void);
+#endif
 extern typeof(migrate_disable) sh_migrate_disable;
 extern typeof(migrate_enable) sh_migrate_enable;
 extern typeof(mmu_interval_notifier_insert) sh_mmu_interval_notifier_insert;

@@ -14,6 +14,34 @@
 #include <asm/pgtable-prot.h>
 #include "el1.h"
 #include "gki.h"
+#if defined(SH_QRD8450_510) && defined(SH_GKI)
+#include <linux/irq_work.h>
+
+/* One pending interrupt per physical CPU. A runner can move between
+ * entries, so a single work item per vCPU could kick the wrong CPU. */
+static struct irq_work sh_kicks[NR_CPUS];
+
+static void sh_kick_irq(struct irq_work *work)
+{
+	/* The IRQ itself breaks the window. No VM or task reference. */
+}
+
+void sh_kicks_init(void)
+{
+	int cpu;
+
+	for_each_possible_cpu(cpu)
+		init_irq_work(&sh_kicks[cpu], sh_kick_irq);
+}
+
+void sh_kicks_sync(void)
+{
+	int cpu;
+
+	for_each_possible_cpu(cpu)
+		irq_work_sync(&sh_kicks[cpu]);
+}
+#endif
 #ifdef SH_GHOST_LEAF
 #include "execute.h"
 #endif
@@ -76,8 +104,18 @@ static void sh_request_exit(struct sh_runner *r, unsigned int reason)
 	if (!r->task)
 		return;
 	smp_store_release(&r->requests, old | reason);
-	if (!old)
+	if (!old) {
+#if defined(SH_QRD8450_510) && defined(SH_GKI)
+		/* Migration is disabled until detach. A pending work item
+		 * on this CPU already supplies the required interrupt. */
+		int cpu = task_cpu(r->task);
+
+		if (cpu != raw_smp_processor_id())
+			irq_work_queue_on(&sh_kicks[cpu], cpu);
+#else
 		kick_process(r->task);
+#endif
+	}
 }
 
 void sh_el1_kick(struct sh_el1 *e, unsigned int id)
@@ -572,7 +610,19 @@ void sh_el1_invalidate(struct sh_el1 *e, bool release)
 	xa_for_each(&e->backing, idx, f) {
 		xa_erase(&e->backing, idx);
 		sh_drop_clone(e, f);
+#ifdef SH_QRD8450_510
+		/* Single-page case of Android 12 mm/gup.c. Dirty the head,
+		 * but release the original FOLL_PIN reference. */
+		if (f->dirty) {
+			struct page *head = compound_head(f->ram);
+
+			if (!PageDirty(head))
+				set_page_dirty_lock(head);
+		}
+		unpin_user_page(f->ram);
+#else
 		unpin_user_pages_dirty_lock(&f->ram, 1, f->dirty);
+#endif
 		kfree(f);
 		cond_resched();
 	}

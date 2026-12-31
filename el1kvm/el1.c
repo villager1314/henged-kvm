@@ -741,7 +741,13 @@ int sh_execute(const struct sh_vm *vm, struct sh_cpu *cpu, struct kvm_run *run)
 			/* WFE has retired. Give a runnable peer a chance without
 			 * holding the VM mutex or an active native window. */
 			mutex_unlock(vm->el1->lock);
+#ifdef SH_QRD8450_510
+			/* Stay runnable. Unlike yield(), this does not move the
+			 * caller to the end of the scheduler class queue. */
+			schedule();
+#else
 			yield();
+#endif
 			mutex_lock(vm->el1->lock);
 			if (seq != cpu->reset_seq || cpu->stopped) {
 				ret = -EAGAIN;
