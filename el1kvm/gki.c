@@ -9,14 +9,17 @@
 #include "kr/core.h"
 #include "kr/hint.h"
 
+#ifndef SH_QRD8450_510
 static typeof(&migrate_disable) disable_cpu_migration __ro_after_init;
 static typeof(&migrate_enable) enable_cpu_migration __ro_after_init;
+#endif
 static typeof(&mmu_interval_notifier_insert) interval_insert __ro_after_init;
 static typeof(&mmu_interval_notifier_remove) interval_remove __ro_after_init;
 static typeof(&mmu_interval_read_begin) interval_begin __ro_after_init;
 
 /* Keep the indirect call inside its own function. No annotations on
  * KVM file operations, notifier callbacks, or the EL1 entry/exit path. */
+#ifndef SH_QRD8450_510
 noinline __nocfi void sh_migrate_disable(void)
 {
 	disable_cpu_migration();
@@ -26,6 +29,7 @@ noinline __nocfi void sh_migrate_enable(void)
 {
 	enable_cpu_migration();
 }
+#endif
 
 noinline __nocfi int sh_mmu_interval_notifier_insert(struct mmu_interval_notifier *mn,
 		struct mm_struct *mm, unsigned long start, unsigned long length,
@@ -69,14 +73,17 @@ int __init sh_gki_init(void)
 		pr_err("el1kvm: KallRecon discovery failed (%d)\n", kallrecon_fail_reason());
 		return -ENOENT;
 	}
+#ifndef SH_QRD8450_510
 	disable_cpu_migration = (typeof(disable_cpu_migration))sh_lookup("migrate_disable");
 	enable_cpu_migration = (typeof(enable_cpu_migration))sh_lookup("migrate_enable");
+	if (!disable_cpu_migration || !enable_cpu_migration)
+		return -ENOENT;
+#endif
 	interval_insert = (typeof(interval_insert))sh_lookup("mmu_interval_notifier_insert");
 	interval_remove = (typeof(interval_remove))sh_lookup("mmu_interval_notifier_remove");
 	interval_begin = (typeof(interval_begin))sh_lookup("mmu_interval_read_begin");
-	if (!disable_cpu_migration || !enable_cpu_migration || !interval_insert ||
-	    !interval_remove || !interval_begin)
+	if (!interval_insert || !interval_remove || !interval_begin)
 		return -ENOENT;
-	pr_info("el1kvm: KallRecon verified 5 GKI interfaces\n");
+	pr_info("el1kvm: required GKI interfaces verified\n");
 	return 0;
 }

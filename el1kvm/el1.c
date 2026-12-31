@@ -99,11 +99,15 @@ static int sh_arm_slice(struct sh_slice *slice, struct sh_cpu *cpu)
 		return -EINTR;
 	if (slice->armed == cutoff)
 		return 0;
+#ifndef SH_QRD8450_510
 	if (slice->armed)
 		hrtimer_cancel(&slice->timer);
+#endif
 	slice->armed = cutoff;
+#ifndef SH_QRD8450_510
 	WRITE_ONCE(slice->expired, false);
 	hrtimer_start(&slice->timer, cutoff, HRTIMER_MODE_ABS_PINNED);
+#endif
 	if (cutoff < slice->end)
 		cpu->stats.el1_deadlines++;
 	return 0;
@@ -439,6 +443,31 @@ static bool sh_local_exit(const struct sh_vm *vm, struct sh_window *w,
 	return true;
 }
 
+static bool sh_host_supported(void)
+{
+	u64 tcr = read_sysreg(tcr_el1);
+
+	/* The gate needs a 39-bit host root and spare TTBR1 bits (no DS). */
+	if (read_sysreg(CurrentEL) != 4 || (tcr & 63) != 25 ||
+	    (tcr & (BIT_ULL(59) | 0xc0bf0000ULL)) != 0x80190000ULL)
+		return false;
+#ifdef SH_QRD8450_510
+	return read_sysreg(id_aa64mmfr1_el1) & (0xfUL << ID_AA64MMFR1_PAN_SHIFT);
+#else
+	return read_sysreg(id_aa64mmfr1_el1) & ID_AA64MMFR1_EL1_PAN_MASK;
+#endif
+}
+
+static void sh_window_end(struct sh_slice *slice)
+{
+	kernel_neon_end();
+#ifdef SH_QRD8450_510
+	/* No timer callback may race the next window's expired reset. */
+	hrtimer_cancel(&slice->timer);
+	preempt_enable();
+#endif
+}
+
 static int sh_enter_once(const struct sh_vm *vm, struct sh_cpu *cpu,
 			 struct kvm_run *run, struct sh_slice *slice)
 {
@@ -490,6 +519,17 @@ static int sh_enter_once(const struct sh_vm *vm, struct sh_cpu *cpu,
 	sh_publish_gate_rules(w, cpu, &x, lower, poll);
 	if (!may_use_simd())
 		return -EOPNOTSUPP;
+#ifdef SH_QRD8450_510
+	/* 5.10 migrate_disable() disables preemption. Pin only after all
+	 * sleepable preparation, through detach, never over mutex_lock(). */
+	preempt_disable();
+	if (!sh_host_supported()) {
+		preempt_enable();
+		return -EOPNOTSUPP;
+	}
+	WRITE_ONCE(slice->expired, false);
+	hrtimer_start(&slice->timer, slice->armed, HRTIMER_MODE_ABS_PINNED);
+#endif
 	/* Pin the view under both locks. While the VM mutex is dropped the
 	 * only shared state accessed here is protected by window_lock or by
 	 * the active reference. No user access or sleeping before detach. */
@@ -499,7 +539,7 @@ static int sh_enter_once(const struct sh_vm *vm, struct sh_cpu *cpu,
 	 * lock, or will see the published runner and request an exit. */
 	if (unlikely(e->stale || READ_ONCE(cpu->irq_lines) != cpu->entry_irqs)) {
 		raw_spin_unlock_irqrestore(&e->window_lock, flags);
-		kernel_neon_end();
+		sh_window_end(slice);
 		return SH_TRAP;
 	}
 	runner->task = current;
@@ -510,7 +550,11 @@ static int sh_enter_once(const struct sh_vm *vm, struct sh_cpu *cpu,
 		mutex_unlock(e->lock);
 	flags = local_daif_save();
 	/* Close the race between the timer firing and unmasking guest IRQs. */
-	if (READ_ONCE(slice->expired)) {
+	if (READ_ONCE(slice->expired)
+#ifdef SH_QRD8450_510
+	    || ktime_get_ns() >= slice->armed
+#endif
+	   ) {
 		vector = -EAGAIN;
 		goto detach;
 	}
@@ -563,7 +607,7 @@ detach:
 	smp_store_release(&e->active, e->active - 1);
 	raw_spin_unlock(&e->window_lock);
 	local_daif_restore(flags);
-	kernel_neon_end();
+	sh_window_end(slice);
 	if (idle && (parallel || READ_ONCE(e->stale)) && wq_has_sleeper(&e->idle))
 		wake_up_all(&e->idle);
 	if (parallel) {
@@ -689,36 +733,35 @@ int sh_execute(const struct sh_vm *vm, struct sh_cpu *cpu, struct kvm_run *run)
 {
 	struct sh_slice slice;
 	struct sh_window *w;
-	u64 host_tcr;
 	int ret;
 
 	ret = sh_prepare_entry(vm, cpu, run);
 	if (ret)
 		return ret;
-	host_tcr = read_sysreg(tcr_el1);
-	/* The gate saves host flags in spare TTBR1 bits; DS changes the
-	 * TTBR address format and is not used by our shadow tables. */
-	if (!vm->el1 || read_sysreg(CurrentEL) != 4 || (host_tcr & 63) != 25 ||
-	    (host_tcr & (BIT_ULL(59) | 0xc0bf0000ULL)) != 0x80190000ULL)
+	if (!vm->el1)
 		return -EOPNOTSUPP;
+	w = vm->el1->windows[cpu->id];
+#ifdef SH_QRD8450_510
+	/* Reuse software ZVA on heterogeneous CPUs across host sleeps. */
+	if (w->native_zva) {
+		sh_el1_reset(vm->el1, cpu->id);
+		w->native_zva = false;
+	}
+#else
 	/* The physical IRQ that breaks a tight loop must reach the CPU
 	 * running this vCPU, including after a sleeping page fault. */
 	sh_migrate_disable();
-#ifdef SH_QRD8450_510
-	if (!(read_sysreg(id_aa64mmfr1_el1) & (0xfUL << ID_AA64MMFR1_PAN_SHIFT))) {
-#else
-	if (!(read_sysreg(id_aa64mmfr1_el1) & ID_AA64MMFR1_EL1_PAN_MASK)) {
-#endif
+	if (!sh_host_supported()) {
 		sh_migrate_enable();
 		return -EOPNOTSUPP;
 	}
 	/* The virtual DCZID_EL0 advertises a 64-byte block. Stay on this CPU
 	 * for the slice and discard mappings if its block size differs. */
-	w = vm->el1->windows[cpu->id];
 	if (w->native_zva != ((read_sysreg(dczid_el0) & 31) == SH_DCZID)) {
 		sh_el1_reset(vm->el1, cpu->id);
 		w->native_zva = !w->native_zva;
 	}
+#endif
 	w->entry_hint = 0;
 	slice.expired = false;
 	slice.counter_read = false;
@@ -767,6 +810,8 @@ int sh_execute(const struct sh_vm *vm, struct sh_cpu *cpu, struct kvm_run *run)
 #endif
 	hrtimer_cancel(&slice.timer);
 	destroy_hrtimer_on_stack(&slice.timer);
+#ifndef SH_QRD8450_510
 	sh_migrate_enable();
+#endif
 	return ret;
 }
